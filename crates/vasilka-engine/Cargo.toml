@@ -1,0 +1,14 @@
+[package]
+name = "vasilka-engine"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+cpal.workspace = true
+tempfile.workspace = true
+rtrb.workspace = true
+vasilka-core.workspace = true
+vasilka-media.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+audio_thread_priority = { version = "0.35.1", default-features = false }

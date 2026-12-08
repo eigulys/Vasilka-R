@@ -1,0 +1,923 @@
+use std::{
+    collections::HashMap,
+    fs,
+    path::{Component, Path, PathBuf},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
+};
+
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::Serialize;
+use walkdir::{DirEntry, WalkDir};
+
+use crate::{
+    Catalog, Result,
+    analysis::{self, Analysis},
+    bump, folder, invalid, now,
+    paths::{self, Stamp},
+    refresh_folder_counts, tags,
+};
+
+const BATCH: usize = 128;
+const DECODE: &str = "decode";
+const FILE_HASH: &str = "file-hash";
+const DECODE_SIGNATURE: &str = "media-v2/dsp-v1/peaks-v1/pcm-sha256/tags-v1";
+
+pub struct IndexOptions<'a> {
+    pub force: bool,
+    pub workers: usize,
+    pub preferred: Option<&'a Path>,
+    pub cache_bytes: u64,
+    pub stop: &'a (dyn Fn() -> bool + Sync),
+    pub defer: &'a (dyn Fn() -> bool + Sync),
+    pub progress: &'a (dyn Fn(&IndexReport) + Sync),
+    pub heartbeat: &'a (dyn Fn() + Sync),
+}
+
+impl Default for IndexOptions<'_> {
+    fn default() -> Self {
+        let workers = std::thread::available_parallelism()
+            .map_or(1, |n| n.get().saturating_sub(2).clamp(1, 4));
+        Self {
+            force: false,
+            workers,
+            preferred: None,
+            cache_bytes: 2 * 1024 * 1024 * 1024,
+            stop: &|| false,
+            defer: &|| false,
+            progress: &|_| {},
+            heartbeat: &|| {},
+        }
+    }
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct IndexReport {
+    pub library_id: Option<i64>,
+    pub discovered: usize,
+    pub decoded: usize,
+    pub file_hashes: usize,
+    pub peak_bytes_written: u64,
+    pub reused: usize,
+    pub failed: usize,
+    pub changed_during_read: usize,
+    pub marked_missing: usize,
+    pub complete_walk: bool,
+    pub cancelled: bool,
+    pub errors: Vec<String>,
+}
+
+impl IndexReport {
+    fn error(&mut self, message: impl Into<String>) {
+        self.failed += 1;
+        if self.errors.len() < 32 {
+            self.errors.push(message.into());
+        }
+    }
+}
+
+struct Discovered {
+    path: PathBuf,
+    stamp: Stamp,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Decode,
+    Hash,
+}
+
+impl Stage {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Decode => DECODE,
+            Self::Hash => FILE_HASH,
+        }
+    }
+    fn signature(self) -> &'static str {
+        match self {
+            Self::Decode => DECODE_SIGNATURE,
+            Self::Hash => analysis::HASH_VERSION,
+        }
+    }
+}
+
+struct Work {
+    id: i64,
+    generation: i64,
+    path: PathBuf,
+    stamp: Stamp,
+    stage: Stage,
+}
+
+enum Product {
+    Decoded(Box<Analysis>),
+    Hash(String),
+}
+enum Outcome {
+    Ready(Product),
+    Stale,
+    Cancelled,
+    Failed(String),
+}
+
+impl Catalog {
+    pub fn index(&self, root: &Path, options: IndexOptions<'_>) -> Result<IndexReport> {
+        self.index_inner(root, options, None)
+    }
+
+    pub fn index_file(&self, source: &Path, options: IndexOptions<'_>) -> Result<IndexReport> {
+        let path = source.canonicalize()?;
+        if !path.is_file() || !vasilka_media::is_audio_candidate(&path) {
+            return Err(crate::invalid("Choose a supported audio file"));
+        }
+        let parent = path
+            .parent()
+            .ok_or_else(|| crate::invalid("Source needs a parent folder"))?;
+        let mut roots = self
+            .libraries()?
+            .into_iter()
+            .filter(|library| library.enabled)
+            .filter(|library| contained_relative(&library.root, &path).is_some())
+            .collect::<Vec<_>>();
+        roots.sort_by_key(|library| std::cmp::Reverse(library.root.components().count()));
+        let mut root = parent.to_path_buf();
+        for candidate in roots {
+            let excluded = self
+                .exclusions(candidate.id)?
+                .into_iter()
+                .any(|folder| contained_relative(&folder, &path).is_some());
+            if !excluded {
+                root = candidate.root;
+                break;
+            }
+        }
+        self.index_inner(&root, options, Some(&path))
+    }
+
+    fn index_inner(
+        &self,
+        root: &Path,
+        options: IndexOptions<'_>,
+        only: Option<&Path>,
+    ) -> Result<IndexReport> {
+        let mut writer = self.writer()?;
+        let mut report = IndexReport::default();
+        let root = match root.canonicalize().and_then(|p| {
+            if p.is_dir() {
+                Ok(p)
+            } else {
+                Err(std::io::Error::other("root is not a directory"))
+            }
+        }) {
+            Ok(path) => path,
+            Err(error) => {
+                let absolute = std::path::absolute(root)?;
+                writer.db.execute(
+                    "UPDATE libraries SET online=0 WHERE root_key=?1",
+                    [paths::key(&absolute)],
+                )?;
+                report.error(format!("{}: {error}", root.display()));
+                return Ok(report);
+            }
+        };
+        fs::create_dir_all(&self.cache)?;
+        let abandoned: bool = writer.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE state='running')",
+            [],
+            |r| r.get(0),
+        )?;
+        let recorded: u64 = writer.db.query_row(
+            "SELECT coalesce(sum(size),0) FROM peak_artifacts",
+            [],
+            |r| r.get(0),
+        )?;
+        let cached_bytes = if abandoned || recorded > options.cache_bytes {
+            self.cleanup_peaks(&mut writer.db, options.cache_bytes)?
+        } else {
+            recorded
+        };
+        let (library, epoch) = {
+            let tx = writer.db.transaction()?;
+            tags::seed(&tx)?;
+            let (id, epoch) = tx.query_row(
+                "INSERT INTO libraries(root_key,root,display_path,name,position,online,epoch)
+                 VALUES (?1,?2,?3,?4,coalesce((SELECT max(position)+1 FROM libraries),0),1,1)
+                 ON CONFLICT(root_key) DO UPDATE SET enabled=1,online=1,epoch=epoch+1,root=excluded.root
+                 RETURNING id,epoch", params![paths::key(&root),paths::encode(&root),paths::display(&root),paths::filename(&root)],
+                |r| Ok((r.get(0)?,r.get(1)?)),
+            )?;
+            tx.execute(
+                "UPDATE jobs SET state='pending',error=NULL WHERE state='running'",
+                [],
+            )?;
+            bump(&tx, "browse")?;
+            tx.commit()?;
+            (id, epoch)
+        };
+        report.library_id = Some(library);
+        let exclusions = exclusions(&writer.db, library)?;
+        let mut folders = HashMap::new();
+        let mut candidates = Vec::with_capacity(BATCH);
+        if let Some(path) = only {
+            candidates.push(path.to_path_buf());
+        }
+        let mut last_commit = std::time::Instant::now();
+        let mut complete = true;
+        let walk = WalkDir::new(&root)
+            .follow_links(false)
+            .follow_root_links(false)
+            .max_open(16)
+            .into_iter()
+            .filter_entry(|entry| included(entry, &root, &exclusions));
+        for item in walk.take(if only.is_some() { 0 } else { usize::MAX }) {
+            (options.heartbeat)();
+            if (options.stop)() {
+                complete = false;
+                report.cancelled = true;
+                break;
+            }
+            match item {
+                Ok(entry)
+                    if entry.file_type().is_file()
+                        && vasilka_media::is_audio_candidate(entry.path()) =>
+                {
+                    candidates.push(entry.into_path());
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    complete = false;
+                    report.error(error.to_string());
+                }
+            }
+            if candidates.len() >= BATCH
+                || (!candidates.is_empty() && last_commit.elapsed().as_millis() >= 50)
+            {
+                let mut batch =
+                    probe_candidates(&mut candidates, &options, &mut report, &mut complete);
+                commit_discovery(
+                    &mut writer.db,
+                    (library, epoch),
+                    &root,
+                    &mut batch,
+                    &mut folders,
+                    options.force,
+                    &mut report,
+                )?;
+                last_commit = std::time::Instant::now();
+                (options.progress)(&report);
+            }
+        }
+        let mut batch = probe_candidates(&mut candidates, &options, &mut report, &mut complete);
+        commit_discovery(
+            &mut writer.db,
+            (library, epoch),
+            &root,
+            &mut batch,
+            &mut folders,
+            options.force,
+            &mut report,
+        )?;
+        if complete && !root.is_dir() {
+            complete = false;
+            report.error("library disappeared during discovery");
+        }
+        if !report.cancelled {
+            let pending = self.queue(
+                &mut writer.db,
+                library,
+                epoch,
+                &options,
+                &mut report,
+                cached_bytes,
+            )?;
+            if !report.cancelled {
+                report.reused = report.discovered.saturating_sub(pending);
+            }
+        }
+        report.cancelled |= (options.stop)();
+        report.complete_walk = only.is_none() && complete && !report.cancelled;
+        {
+            let tx = writer.db.transaction()?;
+            if report.complete_walk {
+                report.marked_missing = tx.execute(
+                    "UPDATE library_assets SET missing=1 WHERE library_id=?1 AND seen_epoch<>?2 AND missing=0 AND excluded=0
+                     AND NOT EXISTS(SELECT 1 FROM versions v JOIN assets a ON a.path_key=v.path_key
+                         WHERE a.id=library_assets.asset_id AND v.state<>'ready')",
+                    params![library,epoch],
+                )?;
+                tx.execute(
+                    "UPDATE assets SET missing=NOT EXISTS(SELECT 1 FROM library_assets a WHERE a.asset_id=assets.id AND a.missing=0)
+                     WHERE id IN (SELECT asset_id FROM library_assets WHERE library_id=?1 AND missing=1)",[library])?;
+            }
+            refresh_folder_counts(&tx, library)?;
+            bump(&tx, "browse")?;
+            tx.commit()?;
+        }
+        if report.peak_bytes_written > 0 || report.changed_during_read > 0 || report.cancelled {
+            self.cleanup_peaks(&mut writer.db, options.cache_bytes)?;
+        }
+        (options.progress)(&report);
+        Ok(report)
+    }
+
+    fn queue(
+        &self,
+        db: &mut Connection,
+        library: i64,
+        epoch: i64,
+        options: &IndexOptions<'_>,
+        report: &mut IndexReport,
+        mut cached_bytes: u64,
+    ) -> Result<usize> {
+        let mut pending = 0;
+        let mut cursor = 0;
+        let max_workers = options.workers.clamp(1, IndexOptions::default().workers);
+        let limit = max_workers * 16;
+        let preferred = options
+            .preferred
+            .and_then(|path| path.canonicalize().ok())
+            .map(|p| paths::key(&p));
+        let mut first = true;
+        loop {
+            while (options.defer)() && !(options.stop)() {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            if (options.stop)() {
+                report.cancelled = true;
+                break;
+            }
+            let work = {
+                let selected = if first { preferred.as_deref() } else { None };
+                let skip = if first { None } else { preferred.as_deref() };
+                let mut stmt = db.prepare_cached(
+                    "SELECT a.id,a.generation,a.path,a.size,a.mtime_ns,a.file_identity,coalesce(d.state,'pending'),coalesce(h.state,'pending')
+                     FROM library_assets la JOIN assets a ON a.id=la.asset_id
+                     LEFT JOIN jobs d ON d.asset_id=a.id AND d.generation=a.generation AND d.stage='decode' AND d.signature=?5
+                     LEFT JOIN jobs h ON h.asset_id=a.id AND h.generation=a.generation AND h.stage='file-hash' AND h.signature=?6
+                     WHERE la.library_id=?1 AND la.seen_epoch=?2 AND la.excluded=0 AND la.missing=0
+                       AND a.id>?3 AND (?7 IS NULL OR a.path_key=?7) AND (?8 IS NULL OR a.path_key<>?8)
+                       AND (d.state IS NOT 'ready' OR h.state IS NOT 'ready')
+                     ORDER BY a.id LIMIT ?4",
+                )?;
+                stmt.query_map(
+                    params![
+                        library,
+                        epoch,
+                        cursor,
+                        limit as i64,
+                        DECODE_SIGNATURE,
+                        analysis::HASH_VERSION,
+                        selected,
+                        skip
+                    ],
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, Vec<u8>>(2)?,
+                            Stamp {
+                                size: r.get(3)?,
+                                mtime: r.get(4)?,
+                                identity: r.get(5)?,
+                            },
+                            r.get::<_, String>(6)?,
+                            r.get::<_, String>(7)?,
+                        ))
+                    },
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            if !first || preferred.is_none() {
+                let Some(last) = work.last() else {
+                    break;
+                };
+                cursor = last.0;
+            }
+            first = false;
+            pending += work.len();
+            let mut tasks = Vec::with_capacity(work.len() * 2);
+            for (id, generation, path, stamp, decode, hash) in work {
+                for (stage, state) in [(Stage::Decode, decode), (Stage::Hash, hash)] {
+                    if state != "ready" {
+                        tasks.push(Work {
+                            id,
+                            generation,
+                            path: paths::decode(&path),
+                            stamp: stamp.clone(),
+                            stage,
+                        });
+                    }
+                }
+            }
+            if tasks.is_empty() {
+                continue;
+            }
+            let tx = db.transaction()?;
+            for work in &tasks {
+                job(&tx, work, "running", None)?;
+            }
+            tx.commit()?;
+            let before = report.peak_bytes_written;
+            self.execute_work(db, options, report, &tasks, max_workers)?;
+            cached_bytes = cached_bytes.saturating_add(report.peak_bytes_written - before);
+            if cached_bytes > options.cache_bytes {
+                cached_bytes = self.cleanup_peaks(db, options.cache_bytes)?;
+            }
+            (options.progress)(report);
+        }
+        Ok(pending)
+    }
+
+    fn execute_work(
+        &self,
+        db: &mut Connection,
+        options: &IndexOptions<'_>,
+        report: &mut IndexReport,
+        tasks: &[Work],
+        max_workers: usize,
+    ) -> Result<()> {
+        let next = AtomicUsize::new(0);
+        let (sender, receiver) = mpsc::sync_channel(max_workers);
+        // Keep SQLite and durable publication on the caller's single writer.
+        std::thread::scope(|scope| {
+            let receiver = receiver;
+            for _ in 0..max_workers.min(tasks.len()) {
+                let sender = sender.clone();
+                let cursor = &next;
+                scope.spawn(move || {
+                    while let Some(task) = tasks.get(cursor.fetch_add(1, Ordering::Relaxed)) {
+                        let outcome = compute(task, &self.cache, options);
+                        if let Err(failure) = sender.send((task, outcome)) {
+                            remove_unpublished(&self.cache, &failure.0.1);
+                            break;
+                        }
+                    }
+                });
+            }
+            drop(sender);
+            while let Ok(first) = receiver.recv() {
+                let mut completed = vec![first];
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(25);
+                while completed.len() < BATCH
+                    && let Ok(result) = receiver
+                        .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                {
+                    completed.push(result);
+                }
+                let tx = db.transaction()?;
+                for (task, outcome) in completed {
+                    (options.heartbeat)();
+                    let current: bool = tx.query_row(
+                        "SELECT generation=?2 FROM assets WHERE id=?1",
+                        params![task.id, task.generation],
+                        |r| r.get(0),
+                    )?;
+                    let outcome = if current
+                        && Stamp::read(&task.path).is_ok_and(|stamp| stamp == task.stamp)
+                    {
+                        outcome
+                    } else {
+                        remove_unpublished(&self.cache, &outcome);
+                        Outcome::Stale
+                    };
+                    match outcome {
+                        Outcome::Ready(result) => {
+                            match result {
+                                Product::Decoded(result) => {
+                                    report.peak_bytes_written += result
+                                        .artifact
+                                        .as_ref()
+                                        .map_or(0, |artifact| artifact.size);
+                                    publish(&tx, task, &result)?;
+                                    bump(&tx, "features")?;
+                                    bump(&tx, "browse")?;
+                                    report.decoded += 1;
+                                }
+                                Product::Hash(value) => {
+                                    hash(&tx, task, "file", &value, Some(task.stamp.size))?;
+                                    report.file_hashes += 1;
+                                }
+                            }
+                            job(&tx, task, "ready", None)?;
+                        }
+                        Outcome::Failed(error) => {
+                            job(&tx, task, "failed", Some(&error))?;
+                            report.error(format!(
+                                "{} [{}]: {error}",
+                                task.path.display(),
+                                task.stage.name()
+                            ));
+                        }
+                        Outcome::Stale => {
+                            report.changed_during_read += 1;
+                            job(
+                                &tx,
+                                task,
+                                "stale",
+                                Some(
+                                    "size, modification time or file identity changed during read",
+                                ),
+                            )?;
+                        }
+                        Outcome::Cancelled => {
+                            report.cancelled = true;
+                            job(&tx, task, "pending", None)?;
+                        }
+                    }
+                }
+                tx.commit()?;
+            }
+            Ok(())
+        })
+    }
+}
+
+fn probe_candidates(
+    candidates: &mut Vec<PathBuf>,
+    options: &IndexOptions<'_>,
+    report: &mut IndexReport,
+    complete: &mut bool,
+) -> Vec<Discovered> {
+    let paths = std::mem::take(candidates);
+    let stat = |path: PathBuf| {
+        (options.heartbeat)();
+        let stamp = Stamp::read(&path);
+        (path, stamp)
+    };
+    // Keep at most two metadata requests in flight on one volume and preserve discovery order.
+    let result = if paths.len() > 1 && options.workers > 1 && IndexOptions::default().workers > 1 {
+        let (first, second) = paths.split_at(paths.len().div_ceil(2));
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| first.iter().cloned().map(stat).collect::<Vec<_>>());
+            let second: Vec<_> = second.iter().cloned().map(stat).collect();
+            let mut first = worker.join().expect("metadata worker");
+            first.extend(second);
+            first
+        })
+    } else {
+        paths.into_iter().map(stat).collect()
+    };
+    candidates.reserve(BATCH);
+    result
+        .into_iter()
+        .filter_map(|(path, stamp)| match stamp {
+            Ok(stamp) => Some(Discovered { path, stamp }),
+            Err(error) => {
+                *complete = false;
+                report.error(format!("{}: {error}", paths::display(&path)));
+                None
+            }
+        })
+        .collect()
+}
+
+fn included(entry: &DirEntry, root: &Path, exclusions: &[PathBuf]) -> bool {
+    if entry.depth() == 0 {
+        return true;
+    }
+    let name = entry.file_name().to_string_lossy();
+    !name.starts_with("._")
+        && !name.eq_ignore_ascii_case("__MACOSX")
+        && !entry
+            .path()
+            .strip_prefix(root)
+            .is_ok_and(|relative| exclusions.iter().any(|prefix| relative.starts_with(prefix)))
+}
+
+fn exclusions(db: &Connection, library: i64) -> Result<Vec<PathBuf>> {
+    let mut statement = db.prepare("SELECT path FROM exclusions WHERE library_id=?1")?;
+    let rows = statement.query_map([library], |r| r.get::<_, Vec<u8>>(0))?;
+    Ok(rows
+        .map(|row| row.map(|bytes| paths::decode(&bytes)))
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+pub fn apply_exclusions(db: &Connection, library: i64, root: &Path) -> Result<()> {
+    let prefixes = exclusions(db, library)?;
+    let root = paths::decode(&paths::key(root));
+    let mut statement = db.prepare("SELECT a.id,a.path FROM library_assets la JOIN assets a ON a.id=la.asset_id WHERE la.library_id=?1")?;
+    for row in statement.query_map([library], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+    })? {
+        let (id, path) = row?;
+        let path = paths::decode(&paths::key(&paths::decode(&path)));
+        let excluded = path
+            .strip_prefix(&root)
+            .is_ok_and(|relative| prefixes.iter().any(|prefix| relative.starts_with(prefix)));
+        db.execute("UPDATE library_assets SET excluded=?3 WHERE library_id=?1 AND asset_id=?2 AND excluded<>?3",params![library,id,excluded])?;
+    }
+    Ok(())
+}
+
+pub fn contained_relative(root: &Path, path: &Path) -> Option<PathBuf> {
+    let relative = path.strip_prefix(root).ok()?;
+    relative
+        .components()
+        .all(|component| matches!(component, Component::Normal(_)))
+        .then(|| relative.into())
+}
+
+fn commit_discovery(
+    db: &mut Connection,
+    scope: (i64, i64),
+    root: &Path,
+    batch: &mut Vec<Discovered>,
+    folders: &mut HashMap<PathBuf, i64>,
+    force: bool,
+    report: &mut IndexReport,
+) -> Result<()> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let (library, epoch) = scope;
+    let tx = db.transaction()?;
+    for entry in batch.drain(..) {
+        let path = &entry.path;
+        let relative = contained_relative(root, path)
+            .ok_or_else(|| invalid("walk returned a path outside the library"))?;
+        let parent = relative.parent().unwrap_or_else(|| Path::new(""));
+        if folders.len() >= 4096 {
+            folders.clear();
+        }
+        let folder_id = if let Some(&id) = folders.get(parent) {
+            id
+        } else {
+            let id = folder(&tx, library, parent)?;
+            folders.insert(parent.into(), id);
+            id
+        };
+        let key = paths::key(path);
+        if tx
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM versions WHERE path_key=?1 AND state<>'ready')",
+            )?
+            .query_row([&key], |r| r.get::<_, bool>(0))?
+        {
+            continue;
+        }
+        let indexed = tx
+            .prepare_cached("SELECT id FROM assets WHERE path_key=?1")?
+            .query_row([&key], |r| r.get::<_, i64>(0))
+            .optional()?;
+        let renamed = if indexed.is_none() {
+            find_rename(&tx, &entry)?
+        } else {
+            None
+        };
+        let id = if let Some(id) = indexed.or(renamed) {
+            tx.prepare_cached(
+                "UPDATE assets SET path_key=?2,path=?3,display_path=?4,filename=?5,size=?6,mtime_ns=?7,file_identity=?8,
+                 missing=0,generation=generation+(size IS NOT ?6 OR mtime_ns IS NOT ?7 OR
+                 (file_identity IS NOT NULL AND file_identity IS NOT ?8) OR ?9 OR ?10)
+                 WHERE id=?1 AND (size IS NOT ?6 OR mtime_ns IS NOT ?7 OR file_identity IS NOT ?8 OR missing OR ?9 OR ?10)",
+            )?.execute(params![id,key,paths::encode(path),paths::display(path),paths::filename(path),
+                entry.stamp.size,entry.stamp.mtime,entry.stamp.identity,force,renamed.is_some()])?;
+            if renamed.is_some() {
+                project_search_after_rename(&tx, id, path)?;
+            }
+            id
+        } else {
+            let filename = paths::filename(path);
+            let display = paths::display(path);
+            let id: i64 = tx.prepare_cached(
+                "INSERT INTO assets(path_key,path,display_path,filename,file_identity,size,mtime_ns,added)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8) RETURNING id",
+            )?.query_row(params![key,paths::encode(path),display,filename,entry.stamp.identity,entry.stamp.size,entry.stamp.mtime,now()],|r| r.get(0))?;
+            tx.prepare_cached("INSERT INTO search_docs VALUES (?1,?2)")?
+                .execute(params![
+                    id,
+                    crate::search::fold(&format!("{filename} {display}"))
+                ])?;
+            id
+        };
+        let context:Option<i64>=tx.prepare_cached(
+            "INSERT INTO library_assets(library_id,asset_id,folder_id,seen_epoch,folder_bpm) VALUES (?1,?2,?3,?4,?5)
+             ON CONFLICT(library_id,asset_id) DO UPDATE SET folder_id=?3,seen_epoch=?4,missing=0,excluded=0,folder_bpm=?5
+             RETURNING context_generation",
+        )?.query_row(params![library,id,folder_id,epoch,analysis::folder_bpm(path,root)],|r|r.get(0))?;
+        if context.is_none() && indexed.is_some() {
+            let ready: Option<(i64, Option<f64>)> = tx
+                .prepare_cached(
+                    "SELECT d.generation,d.rms FROM descriptors d JOIN assets a
+                ON a.id=d.asset_id AND a.generation=d.generation WHERE a.id=?1 AND d.revision=?2",
+                )?
+                .query_row(params![id, analysis::VERSION], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .optional()?;
+            if let Some((generation, rms)) = ready {
+                tags::membership(&tx, id, library, path, root, generation, rms)?;
+                tags::project_search(&tx, id)?;
+            }
+        }
+        report.discovered += 1;
+    }
+    bump(&tx, "browse")?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn find_rename(db: &Connection, entry: &Discovered) -> Result<Option<i64>> {
+    let Some(identity) = &entry.stamp.identity else {
+        return Ok(None);
+    };
+    let mut query = db.prepare_cached(
+        "SELECT id,path FROM assets WHERE file_identity=?1 AND size=?2 AND mtime_ns=?3 LIMIT 2",
+    )?;
+    let rows = query
+        .query_map(
+            params![identity, entry.stamp.size, entry.stamp.mtime],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let [(id, old)] = rows.as_slice() else {
+        return Ok(None);
+    };
+    let old = paths::decode(old);
+    if !matches!(old.symlink_metadata(),Err(error) if error.kind()==std::io::ErrorKind::NotFound) {
+        return Ok(None);
+    }
+    // A rename across library scopes is reconciled via the next complete walk of each root.
+    Ok(Some(*id))
+}
+
+fn project_search_after_rename(db: &Connection, id: i64, path: &Path) -> Result<()> {
+    tags::project_search(db, id)?;
+    db.execute(
+        "UPDATE project_items SET source=?2 WHERE asset_id=?1",
+        params![id, paths::encode(path)],
+    )?;
+    Ok(())
+}
+
+fn compute(work: &Work, cache: &Path, options: &IndexOptions<'_>) -> Outcome {
+    let matches = || Stamp::read(&work.path).is_ok_and(|stamp| stamp == work.stamp);
+    let check = || {
+        (options.heartbeat)();
+        while (options.defer)() && !(options.stop)() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        (options.stop)()
+    };
+    while (options.defer)() && !(options.stop)() {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    if (options.stop)() {
+        return Outcome::Cancelled;
+    }
+    if !matches() {
+        return Outcome::Stale;
+    }
+    let result = match work.stage {
+        Stage::Decode => analysis::analyze(analysis::Input {
+            path: &work.path,
+            cache,
+            peak_key: Some((work.id, work.generation, options.cache_bytes)),
+            start: 0,
+            end: None,
+            stop: &check,
+        })
+        .map(|result| Product::Decoded(Box::new(result))),
+        Stage::Hash => analysis::file_hash(&work.path, &check).map(Product::Hash),
+    };
+    let outcome = match result {
+        Ok(product) => Outcome::Ready(product),
+        Err(error) => Outcome::Failed(error.to_string()),
+    };
+    if !matches() {
+        remove_unpublished(cache, &outcome);
+        return Outcome::Stale;
+    }
+    if (options.stop)() {
+        remove_unpublished(cache, &outcome);
+        return Outcome::Cancelled;
+    }
+    outcome
+}
+
+fn remove_unpublished(cache: &Path, outcome: &Outcome) {
+    if let Outcome::Ready(Product::Decoded(decoded)) = outcome
+        && let Some(artifact) = &decoded.artifact
+    {
+        let _ = fs::remove_file(cache.join(&artifact.file));
+    }
+}
+
+fn job(db: &Connection, work: &Work, state: &str, error: Option<&str>) -> Result<()> {
+    db.prepare_cached(
+        "INSERT INTO jobs(asset_id,generation,stage,signature,state,attempts,error,updated)
+         VALUES (?1,?2,?3,?4,?5,?5='running',?6,?7)
+         ON CONFLICT(asset_id,generation,stage,signature) DO UPDATE SET state=?5,
+         attempts=attempts+(?5='running'),error=?6,updated=?7",
+    )?
+    .execute(params![
+        work.id,
+        work.generation,
+        work.stage.name(),
+        work.stage.signature(),
+        state,
+        error,
+        now()
+    ])?;
+    Ok(())
+}
+
+fn hash(
+    db: &Connection,
+    work: &Work,
+    kind: &str,
+    value: &str,
+    coverage: Option<i64>,
+) -> Result<()> {
+    db.prepare_cached(
+        "INSERT INTO hashes VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(asset_id,kind,version)
+         DO UPDATE SET generation=?2,value=?5,coverage=?6",
+    )?
+    .execute(params![
+        work.id,
+        work.generation,
+        kind,
+        analysis::HASH_VERSION,
+        value,
+        coverage
+    ])?;
+    Ok(())
+}
+
+fn publish(db: &Connection, work: &Work, value: &Analysis) -> Result<()> {
+    let m = &value.media;
+    let d = &value.dsp;
+    let (left, right) = m.markers.forward_loop.unzip();
+    let cues: Vec<_> = m
+        .markers
+        .cues
+        .iter()
+        .map(|cue| serde_json::json!({"id":cue.id,"frame":cue.frame,"label":cue.label}))
+        .collect();
+    db.prepare_cached(
+        "INSERT OR REPLACE INTO media VALUES (?1,?2,?3,'decoded',?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+    )?.execute(params![work.id,work.generation,m.frames,m.rate,m.channels as u32,m.layout,m.bits,m.codec,m.decoder,
+        m.delay,m.padding,left,right,m.markers.unity_midi,serde_json::to_string(&cues)?])?;
+    db.prepare_cached(
+        "INSERT OR REPLACE INTO descriptors VALUES
+         (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28)",
+    )?.execute(params![work.id,work.generation,analysis::VERSION,d.frames,d.peak,d.rms,d.crest,
+        d.brightness,d.harmonicity,d.noisiness,d.flatness,d.frequency,d.midi,d.cents,d.pitch_confidence,d.pitch_source,
+        d.bpm,d.bpm_confidence,d.bpm_source,d.class,d.class_source,d.stated_bpm,Option::<f64>::None,d.stated_midi,d.pitch_class,
+        d.detected_bpm,d.detected_midi,m.rate])?;
+    db.prepare_cached("INSERT OR REPLACE INTO features VALUES (?1,?2,?3,'',?4,?5)")?
+        .execute(params![
+            work.id,
+            work.generation,
+            analysis::VERSION,
+            serde_json::to_string(&analysis::DIMS)?,
+            analysis::vector_blob(&value.vectors)
+        ])?;
+    if let Some(value) = &value.pcm_hash {
+        hash(db, work, "pcm", value, Some(m.frames as i64))?;
+    }
+    if let Some(artifact) = &value.artifact {
+        db.prepare_cached(
+            "INSERT OR REPLACE INTO peak_artifacts VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+        )?
+        .execute(params![
+            work.id,
+            work.generation,
+            crate::peaks::FORMAT,
+            artifact.file,
+            artifact.size,
+            artifact.checksum,
+            artifact.frames,
+            now()
+        ])?;
+    }
+    db.prepare_cached("DELETE FROM asset_tags WHERE asset_id=?1 AND state='automatic' AND (provenance!='clap' OR generation<>?2)")?
+        .execute(params![work.id,work.generation])?;
+    let mut insert = db.prepare_cached("INSERT INTO asset_tags(asset_id,tag_id,provenance,state,generation) VALUES (?1,?2,?3,'automatic',?4)")?;
+    for (tag, source) in tags::automatic(&work.path, value) {
+        insert.execute(params![work.id, tag, source, work.generation])?;
+    }
+    let mut memberships=db.prepare_cached("SELECT la.library_id,l.root FROM library_assets la JOIN libraries l ON l.id=la.library_id WHERE la.asset_id=?1")?;
+    for membership in memberships.query_map([work.id], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+    })? {
+        let (library, root) = membership?;
+        let root = paths::decode(&root);
+        tags::membership(
+            db,
+            work.id,
+            library,
+            &work.path,
+            &root,
+            work.generation,
+            Some(value.dsp.rms),
+        )?;
+    }
+    tags::project_search(db, work.id)?;
+    db.prepare_cached("DELETE FROM jobs WHERE asset_id=?1 AND generation<?2")?
+        .execute(params![work.id, work.generation])?;
+    Ok(())
+}

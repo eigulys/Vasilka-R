@@ -1,0 +1,31 @@
+[package]
+name = "vasilka-cli"
+version.workspace = true
+edition.workspace = true
+autobins = false
+default-run = "vasilka"
+
+[[bin]]
+name = "vasilka"
+path = "src/vasilka_main.rs"
+
+[[bin]]
+name = "sample-atlas"
+path = "src/legacy_main.rs"
+
+[dependencies]
+clap.workspace = true
+vasilka-core.workspace = true
+vasilka-engine.workspace = true
+vasilka-media.workspace = true
+vasilka-catalog.workspace = true
+ctrlc = "3.4.5"
+serde = "1"
+serde_json = "1"
+cpal.workspace = true
+rtrb.workspace = true
+tempfile.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+wasapi = "0.28.0"
+audio_thread_priority = { version = "0.35.1", default-features = false }

@@ -1,0 +1,686 @@
+{
+  "tags": [
+    {
+      "id": "bongos-congas",
+      "label": "Bongos & Congas",
+      "group": "instrument",
+      "prompts": [
+        "The sound of a bongo or conga drum hit.",
+        "A recording of a bongo or conga drum hit."
+      ]
+    },
+    {
+      "id": "claps",
+      "label": "Claps",
+      "group": "instrument",
+      "prompts": [
+        "The sound of a hand clap.",
+        "A recording of a hand clap."
+      ]
+    },
+    {
+      "id": "crashes",
+      "label": "Cymbal Crashes",
+      "group": "instrument",
+      "prompts": [
+        "The sound of a crash cymbal hit.",
+        "A recording of a crash cymbal hit."
+      ]
+    },
+    {
+      "id": "rides",
+      "label": "Cymbal Rides",
+      "group": "instrument",
+      "prompts": [
+        "The sound of a ride cymbal hit.",
+        "A recording of a ride cymbal hit."
+      ]
+    },
+    {
+      "id": "hats-shakers",
+      "label": "Hats & Shakers",
+      "group": "instrument",
+      "prompts": [
+        "The sound of a hi hat or shaker percussion sound.",
+        "A recording of a hi hat or shaker percussion sound."
+      ]
+    },
+    {
+      "id": "kicks",
+      "label": "Kicks",
+      "group": "instrument",
+      "prompts": [
+        "The sound of a kick bass drum hit.",
+        "A recording of a kick bass drum hit."
+      ]
+    },
+    {
+      "id": "metal",
+      "label": "Metal Hits",
+      "group": "instrument",
+      "prompts": [
+        "The sound of a metallic percussion impact.",
+        "A recording of a metallic percussion impact."
+      ]
+    },
+    {
+      "id": "snares",
+      "label": "Snares",
+      "group": "instrument",
+      "prompts": [
+        "The sound of a snare drum hit.",
+        "A recording of a snare drum hit."
+      ]
+    },
+    {
+      "id": "snaps",
+      "label": "Snips & Snaps",
+      "group": "instrument",
+      "prompts": [
+        "The sound of a finger snap.",
+        "A recording of a finger snap."
+      ]
+    },
+    {
+      "id": "toms",
+      "label": "Toms",
+      "group": "instrument",
+      "prompts": [
+        "The sound of a tom drum hit.",
+        "A recording of a tom drum hit."
+      ]
+    },
+    {
+      "id": "guiro",
+      "label": "Vibraslap & Guiro",
+      "group": "instrument",
+      "prompts": [
+        "The sound of a guiro or vibraslap percussion sound.",
+        "A recording of a guiro or vibraslap percussion sound."
+      ]
+    },
+    {
+      "id": "scratches",
+      "label": "Vinyl Scratches",
+      "group": "instrument",
+      "prompts": [
+        "The sound of a DJ scratching a vinyl record.",
+        "A recording of a DJ scratching a vinyl record."
+      ]
+    },
+    {
+      "id": "wood",
+      "label": "Wood Hits",
+      "group": "instrument",
+      "prompts": [
+        "The sound of a wooden percussion hit.",
+        "A recording of a wooden percussion hit."
+      ]
+    },
+    {
+      "id": "blips",
+      "label": "Zaps & Blips",
+      "group": "instrument",
+      "prompts": [
+        "The sound of a short electronic zap or blip.",
+        "A recording of a short electronic zap or blip."
+      ]
+    },
+    {
+      "id": "bass",
+      "label": "Bass & LowKeys",
+      "group": "instrument",
+      "prompts": [
+        "The sound of a low bass instrument note.",
+        "A recording of a low bass instrument note."
+      ]
+    },
+    {
+      "id": "high-keys",
+      "label": "Blips & HighKeys",
+      "group": "instrument",
+      "prompts": [
+        "The sound of a high pitched keyboard or synthesizer note.",
+        "A recording of a high pitched keyboard or synthesizer note."
+      ]
+    },
+    {
+      "id": "leads",
+      "label": "Leads & MidHiKeys",
+      "group": "instrument",
+      "prompts": [
+        "The sound of a synthesizer lead note.",
+        "A recording of a synthesizer lead note."
+      ]
+    },
+    {
+      "id": "pads",
+      "label": "Pads & Textures",
+      "group": "instrument",
+      "prompts": [
+        "The sound of a sustained ambient pad or sound texture.",
+        "A recording of a sustained ambient pad or sound texture."
+      ]
+    },
+    {
+      "id": "stabs",
+      "label": "Stabs & Orch. Hits",
+      "group": "instrument",
+      "prompts": [
+        "The sound of an orchestral hit or synthesizer chord stab.",
+        "A recording of an orchestral hit or synthesizer chord stab."
+      ]
+    },
+    {
+      "id": "bells",
+      "label": "Triangles & Bells",
+      "group": "instrument",
+      "prompts": [
+        "The sound of a triangle or ringing bell.",
+        "A recording of a triangle or ringing bell."
+      ]
+    },
+    {
+      "id": "voice",
+      "label": "Voice & Acapella",
+      "group": "instrument",
+      "prompts": [
+        "The sound of a human voice speaking or singing.",
+        "A recording of a human voice speaking or singing."
+      ]
+    },
+    {
+      "id": "breaks",
+      "label": "Breaks & Smashes",
+      "group": "instrument",
+      "prompts": [
+        "The sound of breaking or smashing objects.",
+        "A recording of breaking or smashing objects."
+      ]
+    },
+    {
+      "id": "rustle",
+      "label": "Cracks & Rustle",
+      "group": "instrument",
+      "prompts": [
+        "The sound of crackling or rustling material.",
+        "A recording of crackling or rustling material."
+      ]
+    },
+    {
+      "id": "explosions",
+      "label": "Explosions & Shots",
+      "group": "instrument",
+      "prompts": [
+        "The sound of an explosion or gunshot.",
+        "A recording of an explosion or gunshot."
+      ]
+    },
+    {
+      "id": "nature",
+      "label": "Nature & Atmospheric",
+      "group": "instrument",
+      "prompts": [
+        "The sound of a natural outdoor ambience.",
+        "A recording of a natural outdoor ambience."
+      ]
+    },
+    {
+      "id": "noise",
+      "label": "Noise & Distortion",
+      "group": "instrument",
+      "prompts": [
+        "The sound of a distorted noise sound.",
+        "A recording of a distorted noise sound."
+      ]
+    },
+    {
+      "id": "sweeps",
+      "label": "Sweeps & Lasers",
+      "group": "instrument",
+      "prompts": [
+        "The sound of an electronic laser or synthesizer frequency sweep.",
+        "A recording of an electronic laser or synthesizer frequency sweep."
+      ]
+    },
+    {
+      "id": "whooshes",
+      "label": "Whooshes & Whips",
+      "group": "instrument",
+      "prompts": [
+        "The sound of a whoosh or whip moving through air.",
+        "A recording of a whoosh or whip moving through air."
+      ]
+    },
+    {
+      "id": "percussion",
+      "label": "Percussion",
+      "group": "instrument",
+      "prompts": []
+    },
+    {
+      "id": "bright",
+      "label": "Bright",
+      "group": "character",
+      "prompts": []
+    },
+    {
+      "id": "dark",
+      "label": "Dark",
+      "group": "character",
+      "prompts": []
+    },
+    {
+      "id": "tonal",
+      "label": "Tonal",
+      "group": "character",
+      "prompts": []
+    },
+    {
+      "id": "noisy",
+      "label": "Noisy",
+      "group": "character",
+      "prompts": []
+    },
+    {
+      "id": "short",
+      "label": "Short",
+      "group": "character",
+      "prompts": []
+    },
+    {
+      "id": "sustained",
+      "label": "Sustained",
+      "group": "character",
+      "prompts": []
+    },
+    {
+      "id": "drums",
+      "label": "Drums",
+      "group": "instrument",
+      "prompts": []
+    },
+    {
+      "id": "synth",
+      "label": "Synth",
+      "group": "instrument",
+      "prompts": []
+    },
+    {
+      "id": "keys",
+      "label": "Keys & Piano",
+      "group": "instrument",
+      "prompts": []
+    },
+    {
+      "id": "guitars",
+      "label": "Guitars",
+      "group": "instrument",
+      "prompts": []
+    },
+    {
+      "id": "strings",
+      "label": "Strings",
+      "group": "instrument",
+      "prompts": []
+    },
+    {
+      "id": "brass",
+      "label": "Brass",
+      "group": "instrument",
+      "prompts": []
+    },
+    {
+      "id": "woodwinds",
+      "label": "Woodwinds",
+      "group": "instrument",
+      "prompts": []
+    },
+    {
+      "id": "foley",
+      "label": "Foley",
+      "group": "instrument",
+      "prompts": []
+    },
+    {
+      "id": "fx",
+      "label": "Sound Effects",
+      "group": "instrument",
+      "prompts": []
+    },
+    {
+      "id": "quiet",
+      "label": "Quiet",
+      "group": "character",
+      "prompts": []
+    },
+    {
+      "id": "high-crest",
+      "label": "High crest",
+      "group": "character",
+      "prompts": []
+    },
+    {
+      "id": "acoustic",
+      "label": "Acoustic",
+      "group": "character",
+      "prompts": []
+    },
+    {
+      "id": "electronic",
+      "label": "Electronic",
+      "group": "character",
+      "prompts": []
+    },
+    {
+      "id": "ambient",
+      "label": "Ambient",
+      "group": "character",
+      "prompts": []
+    },
+    {
+      "id": "dry",
+      "label": "Dry",
+      "group": "character",
+      "prompts": []
+    },
+    {
+      "id": "wet",
+      "label": "Wet",
+      "group": "character",
+      "prompts": []
+    },
+    {
+      "id": "distorted",
+      "label": "Distorted",
+      "group": "character",
+      "prompts": []
+    },
+    {
+      "id": "reversed",
+      "label": "Reversed",
+      "group": "character",
+      "prompts": []
+    },
+    {
+      "id": "layered",
+      "label": "Layered",
+      "group": "character",
+      "prompts": []
+    }
+  ],
+  "patterns": [
+    [
+      "kicks",
+      "kick(?: ?drum)?|bass ?drum"
+    ],
+    [
+      "snares",
+      "snare(?: ?drum)?|rim ?shot|side ?stick|snr|sd(?=\\d)"
+    ],
+    [
+      "hats-shakers",
+      "(?:hi ?|open ?|closed ?)?hat|shaker|maraca|cabasa|chh|ohh|hh(?=\\d)"
+    ],
+    [
+      "claps",
+      "(?:hand ?)?clap"
+    ],
+    [
+      "crashes",
+      "crash(?: ?cymbal)?|cymbal ?crash"
+    ],
+    [
+      "rides",
+      "ride(?: ?cymbal)?|cymbal ?ride"
+    ],
+    [
+      "toms",
+      "(?:floor ?|rack ?)?tom"
+    ],
+    [
+      "bongos-congas",
+      "bongo|conga"
+    ],
+    [
+      "bells",
+      "bell|triangle|cow ?bell|chime|glockenspiel"
+    ],
+    [
+      "percussion",
+      "perc(?:ussion)?|cymbal|tabla|djembe|tambourine|timbal(?:e)?"
+    ],
+    [
+      "metal",
+      "metal(?:lic)? (?:hit|impact|perc(?:ussion)?)|anvil"
+    ],
+    [
+      "wood",
+      "wood(?:en)? (?:hit|impact|block)|clave"
+    ],
+    [
+      "guiro",
+      "guiro|vibraslap"
+    ],
+    [
+      "scratches",
+      "vinyl ?scratch(?:es)?|dj ?scratch(?:es)?|turntable ?scratch(?:es)?"
+    ],
+    [
+      "snaps",
+      "(?:finger ?)?snap"
+    ],
+    [
+      "blips",
+      "zap|blip|bleep|beep"
+    ],
+    [
+      "voice",
+      "vocal|voice|vox|voc|acapella|a ?cappella|spoken word|speech|(?:(?:movie|film) )?dialog(?:ue)?"
+    ],
+    [
+      "leads",
+      "synth ?lead|lead ?synth|lead"
+    ],
+    [
+      "pads",
+      "synth ?pad|pad|drone|texture"
+    ],
+    [
+      "bass",
+      "bass(?! ?drums?(?![^\\W\\d_]))|sub ?bass|reese|808 ?bass"
+    ],
+    [
+      "high-keys",
+      "high ?keys?"
+    ],
+    [
+      "stabs",
+      "stab|orchestral hit|orch hit"
+    ],
+    [
+      "noise",
+      "noise(?: ?burst)?|static|vinyl crackle"
+    ],
+    [
+      "sweeps",
+      "sweep|riser|uplifter|downlifter|laser"
+    ],
+    [
+      "whooshes",
+      "whoosh(?:es)?|woosh(?:es)?|swish(?:es)?|whip"
+    ],
+    [
+      "breaks",
+      "smash(?:es)?|shatter|glass break(?:ing)?"
+    ],
+    [
+      "rustle",
+      "rustle|rustling|crackle"
+    ],
+    [
+      "explosions",
+      "explosion|gunshot|gun shot"
+    ],
+    [
+      "nature",
+      "nature|rain|thunder|ocean (?:wave|ambience)|birdsong|field recording"
+    ],
+    [
+      "drums",
+      "drum|drum ?loop|drum ?break|breakbeat"
+    ],
+    [
+      "synth",
+      "synth|synthesizer|synthesiser"
+    ],
+    [
+      "keys",
+      "keys|keyboard|piano|rhodes|wurlitzer|clavinet|organ"
+    ],
+    [
+      "guitars",
+      "guitar|ukulele|banjo"
+    ],
+    [
+      "strings",
+      "strings|violin|viola|cello|harp"
+    ],
+    [
+      "brass",
+      "brass|trumpet|trombone|tuba|flugelhorn|french horn"
+    ],
+    [
+      "woodwinds",
+      "wood ?winds?|flute|clarinet|oboe|sax(?:ophone)?|bassoon"
+    ],
+    [
+      "foley",
+      "foley|footstep"
+    ],
+    [
+      "fx",
+      "(?:s|sound ?)?fx|sound effects?"
+    ],
+    [
+      "bright",
+      "bright"
+    ],
+    [
+      "dark",
+      "dark"
+    ],
+    [
+      "tonal",
+      "tonal|tuned"
+    ],
+    [
+      "noisy",
+      "noisy"
+    ],
+    [
+      "short",
+      "short"
+    ],
+    [
+      "sustained",
+      "sustained"
+    ],
+    [
+      "acoustic",
+      "acoustic"
+    ],
+    [
+      "electronic",
+      "electronic"
+    ],
+    [
+      "ambient",
+      "ambient|ambience|atmosphere"
+    ],
+    [
+      "dry",
+      "dry"
+    ],
+    [
+      "wet",
+      "wet"
+    ],
+    [
+      "distorted",
+      "distorted|distortion|overdriven"
+    ],
+    [
+      "reversed",
+      "reverse|reversed"
+    ],
+    [
+      "layered",
+      "layered"
+    ]
+  ],
+  "families": {
+    "drums": [
+      "bells",
+      "bongos-congas",
+      "claps",
+      "crashes",
+      "guiro",
+      "hats-shakers",
+      "kicks",
+      "metal",
+      "percussion",
+      "rides",
+      "snaps",
+      "snares",
+      "toms",
+      "wood"
+    ],
+    "percussion": [
+      "bells",
+      "bongos-congas",
+      "claps",
+      "crashes",
+      "guiro",
+      "hats-shakers",
+      "kicks",
+      "metal",
+      "rides",
+      "snaps",
+      "snares",
+      "toms",
+      "wood"
+    ],
+    "synth": [
+      "bass",
+      "blips",
+      "high-keys",
+      "keys",
+      "leads",
+      "pads",
+      "stabs"
+    ],
+    "fx": [
+      "blips",
+      "breaks",
+      "explosions",
+      "foley",
+      "metal",
+      "nature",
+      "noise",
+      "rustle",
+      "scratches",
+      "sweeps",
+      "whooshes",
+      "wood"
+    ]
+  },
+  "opposites": {
+    "bright": "dark",
+    "dark": "bright",
+    "dry": "wet",
+    "wet": "dry",
+    "short": "sustained",
+    "sustained": "short"
+  }
+}

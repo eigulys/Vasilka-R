@@ -1,0 +1,28 @@
+[workspace]
+members = [
+    "crates/vasilka-core",
+    "crates/vasilka-media",
+    "crates/vasilka-engine",
+    "crates/vasilka-catalog",
+    "crates/vasilka-cli",
+    "crates/vasilka-desktop",
+]
+default-members = ["crates/vasilka-cli"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+vasilka-core = { path = "crates/vasilka-core" }
+vasilka-media = { path = "crates/vasilka-media" }
+vasilka-engine = { path = "crates/vasilka-engine" }
+vasilka-catalog = { path = "crates/vasilka-catalog" }
+rtrb = "0.2.3"
+symphonia = { version = "0.5.5", default-features = false, features = ["wav", "aiff", "pcm", "flac", "mpa", "aac", "isomp4", "ogg", "vorbis", "alac", "adpcm", "caf", "mkv"] }
+clap = { version = "4.5", features = ["derive"] }
+cpal = { version = "0.18.2", features = ["realtime"] }
+rubato = "5.1.0"
+audioadapter-buffers = "5.2.0"
+tempfile = "3.27.0"

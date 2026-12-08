@@ -1,0 +1,626 @@
+use std::{io, ops::Range};
+
+use rustfft::{FftPlanner, num_complex::Complex};
+use serde::{Deserialize, Serialize};
+
+use crate::Clip;
+
+#[derive(Clone, Debug)]
+pub enum Effect {
+    Gain(f32),
+    Envelopes(Envelopes),
+    Normalize(f32),
+    FadeIn,
+    FadeOut,
+    Polarity,
+    Silence,
+    Swap,
+    Dc,
+    Gate(f32),
+    TrimSilence(f32),
+    Eq(Vec<Band>, u32),
+    Noise {
+        profile: Range<usize>,
+        reduction: f32,
+        sensitivity: f32,
+    },
+    Dynamics {
+        threshold: f32,
+        ratio: f32,
+        release_ms: f32,
+        squash: f32,
+        limiter: bool,
+        auto: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Filter {
+    HighPass,
+    Bell,
+    LowPass,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Band {
+    pub kind: Filter,
+    pub enabled: bool,
+    pub hz: f32,
+    pub db: f32,
+    pub q: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EnvelopePoint {
+    pub position: f32,
+    pub value: f32,
+    pub bend: f32,
+}
+
+pub type Envelopes = [Vec<EnvelopePoint>; 3];
+
+pub fn envelope_frame(
+    frame: &mut [f32],
+    curves: &Envelopes,
+    position: f32,
+    cursors: &mut [usize; 3],
+) {
+    let volume = envelope_value(&curves[0], position, &mut cursors[0], (0.0, 2.0), 1.0);
+    scale(frame, volume);
+    if let [left, right, ..] = frame {
+        let pan = envelope_value(&curves[1], position, &mut cursors[1], (-1.0, 1.0), 0.0);
+        *left *= 1.0 - pan.max(0.0);
+        *right *= 1.0 + pan.min(0.0);
+        let width = envelope_value(&curves[2], position, &mut cursors[2], (0.0, 2.0), 1.0);
+        let mid = (*left + *right) * 0.5;
+        let side = (*left - *right) * 0.5 * width;
+        (*left, *right) = (mid + side, mid - side);
+    }
+}
+
+pub fn envelope_segment(a: EnvelopePoint, b: EnvelopePoint, phase: f32, range: (f32, f32)) -> f32 {
+    (a.value
+        + (b.value - a.value) * phase
+        + a.bend * 2.0 * (range.1 - range.0) * phase * (1.0 - phase))
+        .clamp(range.0, range.1)
+}
+
+fn envelope_value(
+    curve: &[EnvelopePoint],
+    position: f32,
+    index: &mut usize,
+    range: (f32, f32),
+    default: f32,
+) -> f32 {
+    if curve.is_empty() {
+        return default;
+    }
+    if curve.len() == 1 {
+        return curve[0].value;
+    }
+    while *index > 0 && position < curve[*index].position {
+        *index -= 1;
+    }
+    while *index + 2 < curve.len() && position > curve[*index + 1].position {
+        *index += 1;
+    }
+    let (a, b) = (curve[*index], curve[*index + 1]);
+    let phase = ((position - a.position) / (b.position - a.position)).clamp(0.0, 1.0);
+    envelope_segment(a, b, phase, range)
+}
+
+impl Clip {
+    pub fn apply(&mut self, range: Range<usize>, effect: &Effect) -> crate::editing::Result<()> {
+        if range.is_empty() || range.end > self.frames() {
+            return Err(io::Error::other("Choose a valid sample range").into());
+        }
+        if matches!(effect,Effect::Envelopes(curves) if !curves[1].is_empty()) && self.channels == 1
+        {
+            self.convert(2, self.rate)?;
+        }
+        let length = range.len();
+        let channels = self.channels;
+        let rate = self.rate;
+        let total_frames = self.frames();
+        let mut profile = None;
+        if let Effect::Noise {
+            profile: position, ..
+        } = effect
+        {
+            if position.len() < 32 || position.end > self.frames() {
+                return Err(io::Error::other("Noise profile needs at least 32 frames").into());
+            }
+            profile = Some(noise_reference(
+                &self.data[position.start * channels..position.end * channels],
+                channels,
+            ));
+        }
+        let data = &mut self.data[range.start * channels..range.end * channels];
+        match *effect {
+            Effect::Gain(db) => scale(data, db_gain(db)),
+            Effect::Envelopes(ref curves) => {
+                let mut cursors = [0; 3];
+                for (index, frame) in data.chunks_exact_mut(channels).enumerate() {
+                    let position = (range.start + index) as f32 / (total_frames - 1).max(1) as f32;
+                    envelope_frame(frame, curves, position, &mut cursors);
+                }
+            }
+            Effect::Normalize(db) => self.normalize(range, db),
+            Effect::FadeIn | Effect::FadeOut => {
+                let fade_in = matches!(effect, Effect::FadeIn);
+                for (n, frame) in data.chunks_exact_mut(channels).enumerate() {
+                    let step = if fade_in { n } else { length - n - 1 };
+                    scale(frame, step as f32 / (length - 1).max(1) as f32);
+                }
+            }
+            Effect::Polarity => scale(data, -1.0),
+            Effect::Silence => data.fill(0.0),
+            Effect::Swap if channels >= 2 => {
+                for frame in data.chunks_exact_mut(channels) {
+                    frame.swap(0, 1);
+                }
+            }
+            Effect::Swap => {}
+            Effect::Dc => {
+                for channel in 0..channels {
+                    let mean = data
+                        .iter()
+                        .skip(channel)
+                        .step_by(channels)
+                        .map(|&x| f64::from(x))
+                        .sum::<f64>()
+                        / length as f64;
+                    for sample in data.iter_mut().skip(channel).step_by(channels) {
+                        *sample -= mean as f32;
+                    }
+                }
+            }
+            Effect::Gate(db) => {
+                let threshold = db_gain(db);
+                for frame in data.chunks_exact_mut(channels) {
+                    if peak(frame) < threshold {
+                        frame.fill(0.0);
+                    }
+                }
+            }
+            Effect::TrimSilence(db) => {
+                if self.markers.forward_loop.is_some() {
+                    return Err(
+                        io::Error::other("Trim Silence is disabled for looped audio").into(),
+                    );
+                }
+                let threshold = db_gain(db);
+                let mut voiced = data
+                    .chunks_exact(channels)
+                    .enumerate()
+                    .filter(|(_, frame)| peak(frame) >= threshold);
+                if let Some((first, _)) = voiced.next() {
+                    let last = voiced.next_back().map_or(first, |(position, _)| position);
+                    let window = (rate / 50) as usize;
+                    let first = first + range.start;
+                    let last = last + range.start + 1;
+                    let start = (0..=first)
+                        .rev()
+                        .take(window + 1)
+                        .find(|&at| shared_crossing(self, at))
+                        .unwrap_or(0);
+                    let end = (last..self.frames())
+                        .take(window + 1)
+                        .find(|&at| shared_crossing(self, at))
+                        .unwrap_or(self.frames());
+                    if start < end && end - start >= 2 {
+                        self.crop(start..end);
+                    }
+                }
+            }
+            Effect::Eq(ref bands, oversampling) => {
+                let original = length;
+                let active: Vec<_> = bands.iter().copied().filter(|band| band.enabled).collect();
+                if active.is_empty() {
+                    return Ok(());
+                }
+                let effective_rate = rate.saturating_mul(oversampling.clamp(1, 8));
+                if effective_rate > rate {
+                    let mut block = Clip {
+                        data: data.to_vec(),
+                        channels,
+                        rate,
+                        markers: Default::default(),
+                    };
+                    block.convert_rate(effective_rate)?;
+                    filter(&mut block.data, channels, effective_rate, rate, &active);
+                    block.convert_rate(rate)?;
+                    block.data.resize(original * channels, 0.0);
+                    data.copy_from_slice(&block.data);
+                } else {
+                    filter(data, channels, rate, rate, &active);
+                }
+            }
+            Effect::Noise {
+                reduction,
+                sensitivity,
+                ..
+            } => clean_noise(
+                data,
+                channels,
+                &profile.unwrap(),
+                db_gain(-reduction),
+                sensitivity,
+            ),
+            Effect::Dynamics {
+                threshold,
+                ratio,
+                release_ms,
+                squash,
+                limiter,
+                auto,
+            } => {
+                let lookahead = (rate / 200).max(1) as usize;
+                let threshold = db_gain(threshold);
+                let release = (-1.0 / (release_ms.max(1.0) * rate as f32 / 1000.0)).exp();
+                let mut gain = 1.0_f32;
+                let mut maxima = std::collections::VecDeque::new();
+                let mut read = 0;
+                for at in 0..length {
+                    while read < (at + lookahead).min(length) {
+                        let level = peak(&data[read * channels..(read + 1) * channels]);
+                        while maxima.back().is_some_and(|&(_, value)| value <= level) {
+                            maxima.pop_back();
+                        }
+                        maxima.push_back((read, level));
+                        read += 1;
+                    }
+                    if maxima.front().is_some_and(|&(position, _)| position < at) {
+                        maxima.pop_front();
+                    }
+                    let level = maxima.front().map_or(0.0, |&(_, value)| value);
+                    let target = if level > threshold {
+                        (threshold / level).powf(1.0 - 1.0 / ratio.max(1.0))
+                    } else {
+                        1.0
+                    };
+                    gain = if target < gain {
+                        target
+                    } else {
+                        target + (gain - target) * release
+                    };
+                    scale(&mut data[at * channels..(at + 1) * channels], gain);
+                }
+                if limiter {
+                    let ceiling = db_gain(-0.3);
+                    let drive = db_gain(squash);
+                    for frame in data.chunks_exact_mut(channels) {
+                        let level = peak(frame);
+                        scale(
+                            frame,
+                            if level > 0.0 {
+                                drive.min(ceiling / level)
+                            } else {
+                                drive
+                            },
+                        );
+                    }
+                }
+                if auto {
+                    let level = peak(data);
+                    if level > 0.0 {
+                        scale(data, db_gain(if limiter { -0.3 } else { 0.0 }) / level);
+                    }
+                }
+            }
+        }
+        self.validate()?;
+        Ok(())
+    }
+
+    pub fn loop_crossfade(&mut self, milliseconds: f32) -> io::Result<()> {
+        let Some((start, end)) = self.markers.forward_loop else {
+            return Ok(());
+        };
+        let overlap = (milliseconds.max(0.0) * self.rate as f32 / 1000.0).round() as u64;
+        if overlap == 0 {
+            return Ok(());
+        }
+        if overlap > (end - start) / 4 {
+            return Err(io::Error::other(
+                "Loop crossfade must fit in one quarter of the loop",
+            ));
+        }
+        let (start, end, overlap) = (start as usize, end as usize, overlap as usize);
+        for at in 0..overlap {
+            let wet = (at + 1) as f32 / (overlap + 1) as f32;
+            for channel in 0..self.channels {
+                let tail = (end - overlap + at) * self.channels + channel;
+                let head = (start + at) * self.channels + channel;
+                self.data[tail] = self.data[tail] * (1.0 - wet) + self.data[head] * wet;
+            }
+        }
+        self.delete(start..start + overlap);
+        Ok(())
+    }
+}
+
+pub fn shared_crossing(clip: &Clip, at: usize) -> bool {
+    if at == 0 || at >= clip.frames() {
+        return true;
+    }
+    let channels = clip.channels;
+    let first = (at - 1) * channels;
+    (0..channels).all(|channel| {
+        let (a, b) = (
+            clip.data[first + channel],
+            clip.data[first + channels + channel],
+        );
+        a == 0.0 || b == 0.0 || a.is_sign_positive() != b.is_sign_positive()
+    })
+}
+
+fn peak(samples: &[f32]) -> f32 {
+    samples.iter().fold(0.0_f32, |peak, x| peak.max(x.abs()))
+}
+
+fn db_gain(db: f32) -> f32 {
+    10.0_f32.powf(db / 20.0)
+}
+
+fn scale(samples: &mut [f32], gain: f32) {
+    for sample in samples {
+        *sample *= gain;
+    }
+}
+
+fn coefficients(band: Band, rate: u32, source_rate: u32) -> ([f64; 3], [f64; 3]) {
+    let frequency = f64::from(band.hz).clamp(1.0, f64::from(source_rate) * 0.499);
+    let omega = 2.0 * std::f64::consts::PI * frequency / f64::from(rate);
+    let (sin, cos) = omega.sin_cos();
+    let alpha = sin / (2.0 * f64::from(band.q).clamp(0.1, 20.0));
+    let a = 10.0_f64.powf(f64::from(band.db) / 40.0);
+    let g = (omega / 2.0).tan();
+    let k = 1.0 / (1.0 + g);
+    match band.kind {
+        Filter::HighPass => ([k, -k, 0.0], [1.0, (g - 1.0) * k, 0.0]),
+        Filter::LowPass => ([g * k, g * k, 0.0], [1.0, (g - 1.0) * k, 0.0]),
+        Filter::Bell => (
+            [1.0 + alpha * a, -2.0 * cos, 1.0 - alpha * a],
+            [1.0 + alpha / a, -2.0 * cos, 1.0 - alpha / a],
+        ),
+    }
+}
+
+pub fn response_db(bands: &[Band], rate: u32, oversampling: u32, hz: f32) -> f32 {
+    let effective = rate.saturating_mul(oversampling.max(1));
+    let omega = 2.0 * std::f64::consts::PI * f64::from(hz) / f64::from(effective);
+    let z = Complex::from_polar(1.0, -omega);
+    let z2 = z * z;
+    bands
+        .iter()
+        .copied()
+        .filter(|band| band.enabled)
+        .map(|band| {
+            let (b, a) = coefficients(band, effective, rate);
+            let magnitude = |c: [f64; 3]| (c[0] + c[1] * z + c[2] * z2).norm().max(1e-12);
+            (40.0 * (magnitude(b) / magnitude(a)).log10()) as f32
+        })
+        .sum()
+}
+
+fn filter(samples: &mut [f32], channels: usize, rate: u32, source_rate: u32, bands: &[Band]) {
+    for band in bands {
+        let (b, a) = coefficients(*band, rate, source_rate);
+        let (b, a) = (b.map(|x| x / a[0]), a.map(|x| x / a[0]));
+        for channel in 0..channels {
+            let source: Vec<_> = samples
+                .iter()
+                .skip(channel)
+                .step_by(channels)
+                .map(|&x| f64::from(x))
+                .collect();
+            let last = source.len().saturating_sub(1);
+            let pad = last.min(9);
+            let mut filtered = Vec::with_capacity(source.len() + pad * 2);
+            filtered.extend((1..=pad).rev().map(|pos| 2.0 * source[0] - source[pos]));
+            filtered.extend_from_slice(&source);
+            filtered.extend((1..=pad).map(|pos| 2.0 * source[last] - source[last - pos]));
+            for _ in 0..2 {
+                let x = filtered[0];
+                let dc = (b[0] + b[1] + b[2]) / (a[0] + a[1] + a[2]).max(1e-12);
+                let (mut z1, mut z2) = ((dc - b[0]) * x, (b[2] - a[2] * dc) * x);
+                for value in &mut filtered {
+                    let y = b[0] * *value + z1;
+                    z1 = b[1] * *value - a[1] * y + z2;
+                    z2 = b[2] * *value - a[2] * y;
+                    *value = y;
+                }
+                filtered.reverse();
+            }
+            for (target, value) in samples
+                .iter_mut()
+                .skip(channel)
+                .step_by(channels)
+                .zip(filtered.into_iter().skip(pad).take(source.len()))
+            {
+                *target = value as f32;
+            }
+        }
+    }
+}
+
+const FFT: usize = 1024;
+const HOP: usize = 256;
+
+fn window() -> Vec<f32> {
+    (0..FFT)
+        .map(|index| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * index as f32 / FFT as f32).cos())
+        .collect()
+}
+
+fn noise_reference(samples: &[f32], channels: usize) -> Vec<f32> {
+    let frames = samples.len() / channels;
+    let fft = FftPlanner::new().plan_fft_forward(FFT);
+    let window = window();
+    let mut profile = vec![0.0; FFT / 2 + 1];
+    let mut block = vec![Complex::default(); FFT];
+    let mut count = 0;
+    for start in (0..frames).step_by(HOP) {
+        for channel in 0..channels {
+            for (n, value) in block.iter_mut().enumerate() {
+                *value = Complex::new(
+                    samples
+                        .get((start + n) * channels + channel)
+                        .copied()
+                        .unwrap_or(0.0)
+                        * window[n],
+                    0.0,
+                );
+            }
+            fft.process(&mut block);
+            for (target, value) in profile.iter_mut().zip(&block) {
+                *target += value.norm_sqr();
+            }
+            count += 1;
+        }
+    }
+    for power in &mut profile {
+        *power /= count.max(1) as f32;
+    }
+    profile
+}
+
+fn clean_noise(
+    samples: &mut [f32],
+    channels: usize,
+    profile: &[f32],
+    floor: f32,
+    sensitivity: f32,
+) {
+    let frames = samples.len() / channels;
+    let mut planner = FftPlanner::new();
+    let (forward, inverse) = (planner.plan_fft_forward(FFT), planner.plan_fft_inverse(FFT));
+    let window = window();
+    let mut mixed = vec![0.0; samples.len()];
+    let mut weight = vec![0.0; frames];
+    let mut blocks = vec![vec![Complex::default(); FFT]; channels];
+    let mut gain = vec![1.0; FFT / 2 + 1];
+    let mut desired = gain.clone();
+    for offset in (0..frames + FFT - HOP).step_by(HOP) {
+        let start = offset as isize - (FFT - HOP) as isize;
+        for (channel, block) in blocks.iter_mut().enumerate() {
+            for (n, value) in block.iter_mut().enumerate() {
+                let frame = start + n as isize;
+                let sample = if (0..frames as isize).contains(&frame) {
+                    samples[frame as usize * channels + channel]
+                } else {
+                    0.0
+                };
+                *value = Complex::new(sample * window[n], 0.0);
+            }
+            forward.process(block);
+        }
+        for (bin, target) in desired.iter_mut().enumerate() {
+            let signal = blocks
+                .iter()
+                .map(|block| block[bin].norm_sqr())
+                .sum::<f32>()
+                / channels as f32;
+            *target = (1.0 - sensitivity * profile[bin] / signal.max(1e-20))
+                .clamp(floor * floor, 1.0)
+                .sqrt();
+        }
+        for (bin, level) in gain.iter_mut().enumerate() {
+            let first = bin.saturating_sub(1);
+            let last = (bin + 1).min(desired.len() - 1);
+            let smooth = desired[first..=last].iter().sum::<f32>() / (last - first + 1) as f32;
+            *level = 0.6 * *level + 0.4 * smooth;
+        }
+        for (channel, block) in blocks.iter_mut().enumerate() {
+            for (bin, value) in block.iter_mut().enumerate() {
+                *value *= gain[bin.min(FFT - bin)];
+            }
+            inverse.process(block);
+            for (n, value) in block.iter().enumerate() {
+                let frame = start + n as isize;
+                if (0..frames as isize).contains(&frame) {
+                    let at = frame as usize;
+                    mixed[at * channels + channel] += value.re * window[n] / FFT as f32;
+                    if channel == 0 {
+                        weight[at] += window[n] * window[n];
+                    }
+                }
+            }
+        }
+    }
+    for (frame, (target, source)) in samples
+        .chunks_exact_mut(channels)
+        .zip(mixed.chunks_exact(channels))
+        .enumerate()
+    {
+        for (sample, value) in target.iter_mut().zip(source) {
+            *sample = *value / weight[frame].max(1e-8);
+        }
+    }
+}
+
+pub fn spectrum(clip: &Clip, width: usize, height: usize) -> Vec<f32> {
+    let mut image = vec![0.0; width * height];
+    if width == 0 || height == 0 {
+        return image;
+    }
+    let fft = FftPlanner::new().plan_fft_forward(FFT);
+    let window = window();
+    let mut block = vec![Complex::default(); FFT];
+    let channels = clip.channels;
+    let frames = clip.frames();
+    let frequency_bins: Vec<_> = (0..height)
+        .map(|row| {
+            let curve = 1.0 - row as f32 / height as f32;
+            (1.0_f32 + (FFT / 2 - 1) as f32)
+                .powf(curve)
+                .round()
+                .clamp(1.0, (FFT / 2) as f32) as usize
+        })
+        .collect();
+    for column in 0..width {
+        let center = (column * frames / width) as isize;
+        for (index, value) in block.iter_mut().enumerate() {
+            let frame = center + index as isize - FFT as isize / 2;
+            let sample = if (0..frames as isize).contains(&frame) {
+                let start = frame as usize * channels;
+                clip.data[start..start + channels]
+                    .iter()
+                    .copied()
+                    .max_by(|a, b| a.abs().total_cmp(&b.abs()))
+                    .unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            *value = Complex::new(window[index] * sample, 0.0);
+        }
+        fft.process(&mut block);
+        for (row, &bin) in frequency_bins.iter().enumerate() {
+            let db = 20.0 * (block[bin].norm() / (FFT as f32 * 0.25)).max(1e-6).log10();
+            image[row * width + column] = ((db + 84.0) / 84.0).clamp(0.0, 1.0);
+        }
+    }
+    image
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forward_backward_pass_filter_is_six_db_down_at_cutoff() {
+        for kind in [Filter::HighPass, Filter::LowPass] {
+            for factor in [1, 2, 4, 8] {
+                let band = Band {
+                    kind,
+                    enabled: true,
+                    hz: 1200.0,
+                    db: 0.0,
+                    q: 0.707,
+                };
+                assert!((response_db(&[band], 48000, factor, 1200.0) + 6.0206).abs() < 0.001);
+            }
+        }
+    }
+}

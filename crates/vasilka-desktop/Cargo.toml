@@ -1,0 +1,25 @@
+[package]
+name = "vasilka-desktop"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+clap.workspace = true
+cpal.workspace = true
+rtrb.workspace = true
+vasilka-catalog.workspace = true
+vasilka-core.workspace = true
+vasilka-engine.workspace = true
+vasilka-media.workspace = true
+eframe = { version = "0.33.3", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal", "wayland"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+walkdir = "2.5"
+arboard = { version = "3.7", default-features = false }
+
+tempfile.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_Graphics_Gdi", "Win32_System_Ole", "Win32_System_SystemServices", "Win32_UI_Shell", "Win32_UI_Shell_Common"] }
+windows-core = "0.62.2"

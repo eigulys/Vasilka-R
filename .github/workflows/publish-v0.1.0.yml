@@ -1,0 +1,54 @@
+name: Publish Vasilka v0.1.0
+on:
+  push:
+    branches: [codex/publish-v0.1.0]
+permissions:
+  contents: read
+jobs:
+  publish:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Build and verify Windows x64 package
+        run: |
+          git clone --quiet --single-branch --branch v0.1.0 https://github.com/eigulys/Vasilka-R.git release-source
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Set-Location release-source
+          if ((git rev-parse HEAD) -ne '5fa71ba052bc58cd6d30f477509071d6ba894725') { throw 'Unexpected release commit' }
+          rustup update stable --no-self-update
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +stable build --workspace --release --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & ./target/release/vasilka.exe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & ./scripts/package-windows.ps1 -Output 'target/vasilka-v0.1.0-windows-x64.zip'
+          $packageEntries = tar.exe -tf target/vasilka-v0.1.0-windows-x64.zip
+          if ($LASTEXITCODE -ne 0 -or 'vasilka-desktop.exe' -notin $packageEntries -or 'Vasilka.cmd' -notin $packageEntries) {
+              throw 'Incomplete Windows package'
+          }
+      - name: Upload and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          @'
+          ## Vasilka 0.1.0
+
+          - FX peržiūra atnaujina bangą ir spektrogramą „Sample View“.
+          - „Edit tags“ palaiko kelių žodžių žymas. FL Studio projektų semplai gauna „FLS“ ir projekto informacijos meniu.
+          - „Playback“ turi chromatinę klaviatūrą visam semplui arba atrankai.
+          - Atnaujinti „Preferences“ šriftai ir pridėta „Just gray“ paletė. Pašalinta semplų įrašymo funkcija.
+
+          Išskleisk „Windows x64“ ZIP į rašomą aplanką ir paleisk `Vasilka.cmd`.
+          '@ | Set-Content -LiteralPath release-notes.md -Encoding utf8
+          $packagePath = 'release-source/target/vasilka-v0.1.0-windows-x64.zip'
+          gh release create v0.1.0 $packagePath --repo eigulys/Vasilka-R --title 'Vasilka v0.1.0' --notes-file release-notes.md --verify-tag --draft
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $release = gh release view v0.1.0 --repo eigulys/Vasilka-R --json assets | ConvertFrom-Json
+          if ('vasilka-v0.1.0-windows-x64.zip' -notin $release.assets.name) { throw 'Windows package upload failed' }
+          gh release edit v0.1.0 --repo eigulys/Vasilka-R --draft=false --latest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

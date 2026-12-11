@@ -171,8 +171,8 @@ fn switches_seek_spans_across_a_thousand_generations() {
 }
 
 #[test]
-fn stops_pending_pcm_and_records_threshold_pause_and_take_without_allocations() {
-    use vasilka_engine::{capture::capture, transport::transport};
+fn stops_pending_pcm_without_allocations() {
+    use vasilka_engine::transport::transport;
 
     let (control, mut feeds, mut output, mut spans) = transport(1_000, 1, 4, 16);
     control.request(1, false);
@@ -184,27 +184,6 @@ fn stops_pending_pcm_and_records_threshold_pause_and_take_without_allocations() 
     checked_render(|| output.render(&mut pcm));
     assert_eq!(pcm, [[0.0; 2]; 19]);
     assert!(spans.pop().is_err());
-
-    let (ctl, mut input, mut blocks) = capture(4, 5);
-    ctl.arm(0.25);
-    checked_render(|| input.push(&[[0.0; 2], [0.2; 2], [0.25; 2], [0.5; 2]]));
-    ctl.pause();
-    checked_render(|| input.push(&[[0.8; 2]; 2]));
-    ctl.start();
-    checked_render(|| input.push(&[[0.5; 2]; 5]));
-    let first = blocks.pop().unwrap();
-    let second = blocks.pop().unwrap();
-    assert_eq!(
-        (first.frames().len(), first.input_frame, first.new_take),
-        (2, 2, true)
-    );
-    assert_eq!(
-        (second.frames().len(), second.input_frame, second.new_take),
-        (3, 6, true)
-    );
-    assert!(ctl.ended());
-    assert_eq!(ctl.frames(), 5);
-    assert_eq!(ctl.lost(), 0);
 }
 
 #[test]

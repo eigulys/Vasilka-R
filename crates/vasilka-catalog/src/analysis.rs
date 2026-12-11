@@ -13,6 +13,7 @@ use vasilka_media::{PcmSource, WaveMarkers, wave_markers};
 use crate::{
     Result, invalid,
     peaks::{Artifact, Builder},
+    tempo,
 };
 
 pub const VERSION: &str = "rust-16k-mel-mfcc-chroma-envelope-v1";
@@ -174,7 +175,12 @@ pub fn analyze(input: Input<'_>) -> Result<Analysis> {
     markers.forward_loop = markers.forward_loop.filter(|&(_, end)| end <= frames);
     markers.cues.retain(|cue| cue.frame <= frames);
     let mut vectors = describe(&mono, dsp.rms, &mut dsp, input.stop)?;
-    hints(input.path, &markers, &mut dsp);
+    hints(
+        input.path,
+        &markers,
+        frames as f64 / f64::from(rate),
+        &mut dsp,
+    );
     vectors[5] = (dsp.bpm.unwrap_or(0.0) / 250.0) as f32;
     digest.update(frames.to_le_bytes());
     let artifact = match (peak, input.peak_key) {
@@ -412,7 +418,7 @@ fn describe(
             dsp.pitch_class = Some((midi.round() as i32).rem_euclid(12));
             dsp.pitch_source = Some("audio");
         }
-        (dsp.bpm, dsp.bpm_confidence) = estimate_tempo(&flux, &energy);
+        (dsp.bpm, dsp.bpm_confidence) = tempo::estimate(samples, RATE);
         dsp.bpm_source = dsp.bpm.map(|_| "audio-autocorrelation");
     }
     let mut features = Vec::with_capacity(DIMS.iter().sum());
@@ -540,117 +546,6 @@ fn pitch(samples: &[f32], energy: &[f64]) -> (Option<f64>, f64) {
     (Some(f64::from(RATE) / refined), center.clamp(0.0, 1.0))
 }
 
-fn estimate_tempo(flux: &[f64], energy: &[f64]) -> (Option<f64>, Option<f64>) {
-    let mean_level = energy.iter().sum::<f64>() / energy.len() as f64;
-    let deviation = (energy
-        .iter()
-        .map(|value| (value - mean_level).powi(2))
-        .sum::<f64>()
-        / energy.len() as f64)
-        .sqrt();
-    if mean_level <= 1e-8 || deviation / mean_level <= 0.1 {
-        return (None, Some(0.0));
-    }
-    let rate = f64::from(RATE) / HOP as f64;
-    let mut onset: Vec<_> = flux
-        .iter()
-        .enumerate()
-        .map(|(i, &flux)| {
-            if i == 0 {
-                return 0.0;
-            }
-            flux * 0.35 + (energy[i] - energy[i - 1]).max(0.0)
-        })
-        .collect();
-    if onset.len() < (rate * 1.5) as usize {
-        return (None, None);
-    }
-    let mean = onset.iter().sum::<f64>() / onset.len() as f64;
-    for value in &mut onset {
-        *value = (*value - mean).max(0.0);
-    }
-    let min = (60.0 * rate / 250.0).floor() as usize;
-    let max = ((60.0 * rate / 50.0).ceil() as usize).min(onset.len() / 2);
-    let correlations: Vec<_> = (0..=max + 1)
-        .map(|lag| {
-            let (mut aa, mut bb, mut ab) = (0.0, 0.0, 0.0);
-            for (&a, &b) in onset.iter().zip(&onset[lag..]) {
-                aa += a * a;
-                bb += b * b;
-                ab += a * b;
-            }
-            ab / (aa * bb).sqrt().max(1e-12)
-        })
-        .collect();
-    let peaks = (min..=max).filter(|&i| {
-        correlations[i] >= correlations[i - 1] && correlations[i] > correlations[i + 1]
-    });
-    let best = peaks.clone().map(|i| correlations[i]).fold(0.0, f64::max);
-    let interval = onset_interval(energy, rate);
-    let lag = interval
-        .and_then(|interval| {
-            peaks
-                .clone()
-                .filter(|&i| (i as f64 / interval - 1.0).abs() < 0.15 && correlations[i] >= 0.15)
-                .max_by(|&a, &b| correlations[a].total_cmp(&correlations[b]))
-        })
-        .or_else(|| {
-            peaks
-                .into_iter()
-                .find(|&i| correlations[i] >= (best * 0.92).max(0.15))
-        });
-    let confidence = lag.map_or(best, |i| correlations[i]);
-    let bpm = lag
-        .map(|lag| {
-            let (left, center, right) = (
-                correlations[lag - 1],
-                correlations[lag],
-                correlations[lag + 1],
-            );
-            let refined = lag as f64
-                + (0.5 * (right - left) / (2.0 * center - left - right)).clamp(-0.5, 0.5);
-            60.0 * rate / refined
-        })
-        .filter(|bpm| (50.0..=250.0).contains(bpm));
-    (bpm, Some(confidence))
-}
-
-fn onset_interval(energy: &[f64], rate: f64) -> Option<f64> {
-    let rising: Vec<_> = energy.windows(2).map(|p| (p[1] - p[0]).max(0.0)).collect();
-    let threshold = rising.iter().copied().fold(0.0, f64::max) * 0.20;
-    if threshold < 1e-8 {
-        return None;
-    }
-    let mut peaks = Vec::<usize>::new();
-    for (i, p) in rising.windows(3).enumerate() {
-        let i = i + 1;
-        if p[1] < threshold || p[1] < p[0] || p[1] <= p[2] {
-            continue;
-        }
-        if let Some(last) = peaks.last_mut()
-            && ((i - *last) as f64) < rate * 0.1
-        {
-            if rising[i] > rising[*last] {
-                *last = i;
-            }
-        } else {
-            peaks.push(i);
-        }
-    }
-    let mut gaps: Vec<_> = peaks.windows(2).map(|p| (p[1] - p[0]) as f64).collect();
-    if gaps.len() < 3 {
-        return None;
-    }
-    gaps.sort_by(f64::total_cmp);
-    let median = gaps[gaps.len() / 2];
-    let similar = gaps
-        .iter()
-        .filter(|&&gap| (gap / median - 1.0).abs() < 0.15)
-        .count();
-    ((rate * 60.0 / 250.0..=rate * 60.0 / 50.0).contains(&median) && similar * 4 >= gaps.len() * 3)
-        .then_some(median)
-}
-
 fn named_bpm(text: &str) -> Option<f64> {
     static BPM: OnceLock<regex::Regex> = OnceLock::new();
     BPM.get_or_init(|| regex::Regex::new(r"(?i)(?:^|[^\pL\d])(\d{2,3}(?:\.\d+)?)\s*bpm(?:$|[^\pL])|(?:^|[^\pL])bpm[ _-]*(\d{2,3}(?:\.\d+)?)(?:$|[^\pL\d])").expect("BPM pattern"))
@@ -667,31 +562,13 @@ pub fn folder_bpm(path: &Path, root: &Path) -> Option<f64> {
         .find_map(|name| named_bpm(&name.to_string_lossy()))
 }
 
-pub fn hints(path: &Path, markers: &WaveMarkers, dsp: &mut Descriptors) {
-    static CLASS: OnceLock<regex::Regex> = OnceLock::new();
+fn hints(path: &Path, markers: &WaveMarkers, seconds: f64, dsp: &mut Descriptors) {
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
     dsp.stated_bpm = named_bpm(&stem);
     dsp.detected_bpm = dsp.bpm;
     dsp.detected_midi = dsp.midi;
-    let one_shot = CLASS
-        .get_or_init(|| {
-            regex::Regex::new(
-                r"(?i)(?:^|[^\pL])(?:one[ _-]?shot|one[ _-]?hit|single[ _-]?hit)(?:$|[^\pL])",
-            )
-            .expect("one-shot pattern")
-        })
-        .is_match(&stem);
-    (dsp.class, dsp.class_source) = if markers.forward_loop.is_some() {
-        ("loop", "embedded-loop")
-    } else if one_shot {
-        ("one-shot", "filename")
-    } else if dsp.stated_bpm.is_some() {
-        ("loop", "filename")
-    } else if dsp.bpm.is_some() && dsp.bpm_confidence.unwrap_or_default() > 0.25 {
-        ("loop", "audio-autocorrelation")
-    } else {
-        ("one-shot", "default")
-    };
+    (dsp.class, dsp.class_source) =
+        sample_class(&stem, markers.forward_loop.is_some(), seconds, dsp);
     if dsp.class == "loop" {
         if let Some(value) = dsp.stated_bpm {
             dsp.bpm = Some(value);
@@ -700,7 +577,7 @@ pub fn hints(path: &Path, markers: &WaveMarkers, dsp: &mut Descriptors) {
     } else {
         dsp.bpm = None;
         dsp.bpm_source = None;
-        if one_shot {
+        if dsp.class_source == "filename" {
             dsp.bpm_confidence = None;
         }
     }
@@ -717,6 +594,43 @@ pub fn hints(path: &Path, markers: &WaveMarkers, dsp: &mut Descriptors) {
         dsp.midi = Some(f64::from(midi));
         dsp.pitch_class = Some(midi as i32 % 12);
         dsp.pitch_source = Some("embedded-unity");
+    }
+}
+
+pub(crate) fn sample_class(
+    stem: &str,
+    embedded_loop: bool,
+    seconds: f64,
+    dsp: &Descriptors,
+) -> (&'static str, &'static str) {
+    static ONE_SHOT: OnceLock<regex::Regex> = OnceLock::new();
+    static PHRASE: OnceLock<regex::Regex> = OnceLock::new();
+    let words = crate::tags::name_words(stem);
+    let one_shot = ONE_SHOT.get_or_init(|| {
+        regex::Regex::new(r"\b(?:one ?shots?|one ?hits?|single ?hits?)\b")
+            .expect("one-shot pattern")
+    });
+    let phrase = PHRASE.get_or_init(|| {
+        regex::Regex::new(r"\b(?:arp|arpegg?ios?|arpeggiated|melody|melodies|melodic phrase|riff|sequence|chord progression)(?:s|\d+)?\b")
+            .expect("musical phrase pattern")
+    });
+    if embedded_loop {
+        ("loop", "embedded-loop")
+    } else if one_shot.is_match(&words) {
+        ("one-shot", "filename")
+    } else if dsp.stated_bpm.is_some()
+        || words
+            .split_whitespace()
+            .any(|word| matches!(word, "loop" | "loops"))
+        || (seconds >= 2.0 && phrase.is_match(&words))
+    {
+        ("loop", "filename")
+    } else if dsp.detected_bpm.is_some() && dsp.bpm_confidence.unwrap_or_default() > 0.25 {
+        ("loop", "audio-autocorrelation")
+    } else if seconds >= 8.0 && dsp.rms > -65.0 && dsp.harmonicity.unwrap_or_default() >= 35.0 {
+        ("loop", "sustained-tonal")
+    } else {
+        ("one-shot", "default")
     }
 }
 

@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::{Catalog, Result, analysis::Analysis, bump, invalid, paths, search::fold};
 
 const VOCABULARY: &str = "vasilka-tags-v1";
+const SILENT_RMS: f64 = -100.0;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Tag {
@@ -86,7 +87,7 @@ pub fn ensure_label(db: &Connection, id: &str) -> Result<()> {
     Ok(())
 }
 
-fn name_words(text: &str) -> String {
+pub(crate) fn name_words(text: &str) -> String {
     let mut result = String::new();
     let chars: Vec<_> = text.chars().collect();
     for (i, &c) in chars.iter().enumerate() {
@@ -208,8 +209,8 @@ fn specific(id: &str) -> bool {
 pub fn automatic(path: &Path, analysis: &Analysis) -> BTreeMap<&'static str, &'static str> {
     let mut result = BTreeMap::new();
     let d = &analysis.dsp;
-    if d.rms < -100.0 {
-        return result;
+    if d.rms < SILENT_RMS {
+        return BTreeMap::from([("silent", "dsp")]);
     }
     let seconds = analysis.media.frames as f64 / f64::from(analysis.media.rate);
     for (id, measured) in [
@@ -227,7 +228,80 @@ pub fn automatic(path: &Path, analysis: &Analysis) -> BTreeMap<&'static str, &'s
         }
     }
     name_hints(path, None, &mut result);
+    if result.is_empty() {
+        result.insert("medium-length", "dsp");
+    }
     result
+}
+
+pub(crate) fn backfill_untagged(db: &Connection) -> Result<()> {
+    seed(db)?;
+    let mut candidates = db.prepare(
+        "SELECT a.id,a.generation,d.rms,1.0*m.frames/m.rate
+         FROM assets a
+         JOIN descriptors d ON d.asset_id=a.id AND d.generation=a.generation
+         JOIN media m ON m.asset_id=a.id AND m.generation=a.generation
+         WHERE d.rms IS NOT NULL AND m.frames>0 AND m.rate>0
+           AND NOT EXISTS(SELECT 1 FROM asset_tags t WHERE t.asset_id=a.id)
+           AND NOT EXISTS(SELECT 1 FROM membership_tags t WHERE t.asset_id=a.id)
+           AND NOT EXISTS(
+               SELECT 1 FROM library_assets l WHERE l.asset_id=a.id AND (
+                   trim(coalesce(l.legacy_user->>'$.tags',''))<>''
+                   OR json_array_length(l.legacy_user,'$.overrides.manual_tags')>0
+                   OR json_array_length(l.legacy_user,'$.overrides.rejected_tags')>0
+               )
+           )",
+    )?;
+    let rows = candidates
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, f64>(2)?,
+                row.get::<_, f64>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut insert = db.prepare_cached(
+        "INSERT INTO asset_tags(asset_id,tag_id,provenance,state,generation)
+         VALUES (?1,?2,'dsp','automatic',?3)",
+    )?;
+    for (id, generation, rms, seconds) in rows {
+        let tag = if rms < SILENT_RMS {
+            "silent"
+        } else if seconds <= 0.5 {
+            "short"
+        } else if seconds >= 3.0 {
+            "sustained"
+        } else {
+            "medium-length"
+        };
+        insert.execute(params![id, tag, generation])?;
+        project_search(db, id)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn add_filename_hints(
+    db: &Connection,
+    id: i64,
+    path: &Path,
+    generation: i64,
+) -> Result<bool> {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let mut statement = db.prepare_cached(
+        "INSERT INTO asset_tags(asset_id,tag_id,provenance,state,generation)
+         SELECT ?1,?2,'filename','automatic',?3
+         WHERE NOT EXISTS(
+             SELECT 1 FROM asset_tags WHERE asset_id=?1 AND state='automatic' AND tag_id IN (?2,?4)
+         )",
+    )?;
+    let mut changed = false;
+    for tag in name_ids(&name_words(&stem), false) {
+        let opposite = vocabulary().opposites.get(tag);
+        changed |= statement.execute(params![id, tag, generation, opposite])? != 0;
+    }
+    Ok(changed)
 }
 
 fn name_hints(path: &Path, root: Option<&Path>, result: &mut BTreeMap<&'static str, &'static str>) {
@@ -279,6 +353,30 @@ fn name_hints(path: &Path, root: Option<&Path>, result: &mut BTreeMap<&'static s
     }
 }
 
+pub(crate) fn sync_fl_membership(
+    db: &Connection,
+    id: i64,
+    library: i64,
+    in_project: bool,
+) -> Result<()> {
+    let changed = if in_project {
+        db.prepare_cached(
+            "INSERT OR IGNORE INTO membership_tags
+             SELECT ?1, id, 'fls', generation FROM assets WHERE id=?2",
+        )?
+        .execute(params![library, id])?
+    } else {
+        db.prepare_cached(
+            "DELETE FROM membership_tags WHERE library_id=?1 AND asset_id=?2 AND tag_id='fls'",
+        )?
+        .execute(params![library, id])?
+    };
+    if changed != 0 {
+        project_search(db, id)?;
+    }
+    Ok(())
+}
+
 pub fn membership(
     db: &Connection,
     id: i64,
@@ -288,9 +386,11 @@ pub fn membership(
     generation: i64,
     rms: Option<f64>,
 ) -> Result<()> {
-    db.prepare_cached("DELETE FROM membership_tags WHERE asset_id=?1 AND library_id=?2")?
-        .execute(params![id, library])?;
-    if rms.is_some_and(|v| v >= -100.0) {
+    db.prepare_cached(
+        "DELETE FROM membership_tags WHERE asset_id=?1 AND library_id=?2 AND tag_id<>'fls'",
+    )?
+    .execute(params![id, library])?;
+    if rms.is_some_and(|v| v >= SILENT_RMS) {
         let mut measured = BTreeMap::new();
         let mut stmt = db.prepare_cached(
             "SELECT tag_id FROM asset_tags WHERE asset_id=?1 AND provenance='dsp'",
@@ -403,12 +503,156 @@ fn legacy_tag(id: String, state: &str) -> Tag {
     }
 }
 
-pub fn project_search(db: &Connection, id: i64) -> Result<()> {
-    let (filename, path): (String, String) = db.query_row(
-        "SELECT filename,display_path FROM assets WHERE id=?1",
-        [id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+fn alias_term(text: &str) -> String {
+    name_words(text)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn matches_alias(words: &str, term: &str) -> bool {
+    let starts_with_digit = term.starts_with(|c: char| c.is_ascii_digit());
+    let ends_with_digit = term.ends_with(|c: char| c.is_ascii_digit());
+    words.match_indices(term).any(|(start, hit)| {
+        let before = words[..start].chars().next_back();
+        let after = words[start + hit.len()..].chars().next();
+        !before.is_some_and(|c| c.is_alphabetic() || starts_with_digit && c.is_ascii_digit())
+            && !after.is_some_and(|c| c.is_alphabetic() || ends_with_digit && c.is_ascii_digit())
+    })
+}
+
+fn filename_words(filename: &str) -> String {
+    alias_term(
+        &Path::new(filename)
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy(),
+    )
+}
+
+pub(crate) fn backfill_filename_tags(db: &Connection) -> Result<()> {
+    seed(db)?;
+    let mut query = db.prepare(
+        "SELECT id,label FROM tags WHERE vocabulary='manual-v1' AND tag_group IN ('instrument','character')",
     )?;
+    for row in query.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })? {
+        let (tag, label) = row?;
+        add_default_alias(db, &tag, &label)?;
+    }
+    let mut query = db.prepare(
+        "SELECT id,path,generation FROM assets WHERE NOT EXISTS(
+            SELECT 1 FROM asset_tags t WHERE t.asset_id=assets.id AND t.tag_id='silent' AND t.provenance='dsp'
+         )",
+    )?;
+    for row in query.query_map([], |row| {
+        Ok((row.get(0)?, row.get::<_, Vec<u8>>(1)?, row.get(2)?))
+    })? {
+        let (id, path, generation) = row?;
+        if add_filename_hints(db, id, &paths::decode(&path), generation)? {
+            project_search(db, id)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn add_default_alias(db: &Connection, tag: &str, label: &str) -> Result<()> {
+    let term = alias_term(label);
+    if !term.is_empty()
+        && db.execute(
+            "INSERT OR IGNORE INTO filename_aliases VALUES (?1,?2)",
+            params![tag, term],
+        )? != 0
+    {
+        update_alias_matches(db, tag)?;
+    }
+    Ok(())
+}
+
+fn update_alias_matches(db: &Connection, tag: &str) -> Result<usize> {
+    let mut query = db.prepare("SELECT term FROM filename_aliases WHERE tag_id=?1")?;
+    let terms = query
+        .query_map([tag], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut query = db.prepare(
+        "SELECT id,filename,generation,EXISTS(SELECT 1 FROM asset_tags t
+         WHERE t.asset_id=a.id AND t.tag_id=?1 AND t.provenance='filename-rule') FROM assets a",
+    )?;
+    let rows = query.query_map([tag], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, bool>(3)?,
+        ))
+    })?;
+    let mut found = 0;
+    for row in rows {
+        let (id, filename, generation, previous) = row?;
+        let matched = if terms.is_empty() {
+            false
+        } else {
+            let words = filename_words(&filename);
+            terms.iter().any(|term| matches_alias(&words, term))
+        };
+        found += usize::from(matched);
+        if previous != matched {
+            if matched {
+                db.prepare_cached(
+                    "INSERT INTO asset_tags(asset_id,tag_id,provenance,state,generation)
+                    VALUES (?1,?2,'filename-rule','automatic',?3)",
+                )?
+                .execute(params![id, tag, generation])?;
+            } else {
+                db.prepare_cached("DELETE FROM asset_tags WHERE asset_id=?1 AND tag_id=?2 AND provenance='filename-rule'")?
+                    .execute(params![id, tag])?;
+            }
+            project_text(db, id, &filename)?;
+        }
+    }
+    Ok(found)
+}
+
+pub(crate) fn refresh_filename_aliases(db: &Connection, id: i64, path: &Path) -> Result<()> {
+    let mut rules =
+        db.prepare_cached("SELECT tag_id,term FROM filename_aliases ORDER BY tag_id")?;
+    let mut rows = rules.query([])?;
+    let Some(mut rule) = rows.next()? else {
+        return Ok(());
+    };
+    let words = filename_words(&paths::filename(path));
+    let mut matched = BTreeSet::new();
+    loop {
+        if matches_alias(&words, rule.get_ref(1)?.as_str()?) {
+            matched.insert(rule.get::<_, String>(0)?);
+        }
+        let Some(next) = rows.next()? else { break };
+        rule = next;
+    }
+    db.prepare_cached("DELETE FROM asset_tags WHERE asset_id=?1 AND provenance='filename-rule'")?
+        .execute([id])?;
+    let mut insert = db.prepare_cached(
+        "INSERT INTO asset_tags(asset_id,tag_id,provenance,state,generation)
+         SELECT id,?2,'filename-rule','automatic',generation FROM assets WHERE id=?1",
+    )?;
+    for tag in matched {
+        insert.execute(params![id, tag])?;
+    }
+    Ok(())
+}
+
+pub fn project_search(db: &Connection, id: i64) -> Result<()> {
+    let filename: String = db
+        .prepare_cached("SELECT filename FROM assets WHERE id=?1")?
+        .query_row([id], |r| r.get(0))?;
+    project_text(db, id, &filename)
+}
+
+fn project_text(db: &Connection, id: i64, filename: &str) -> Result<()> {
+    let path: String = db
+        .prepare_cached("SELECT display_path FROM assets WHERE id=?1")?
+        .query_row([id], |r| r.get(0))?;
     let mut text = format!("{filename} {path}");
     let mut stmt = db.prepare_cached("SELECT t.id,t.label FROM tags t JOIN asset_tags a ON a.tag_id=t.id WHERE a.asset_id=?1 AND a.state!='reject'
         UNION SELECT t.id,t.label FROM membership_tags a JOIN tags t ON t.id=a.tag_id WHERE a.asset_id=?1")?;
@@ -482,6 +726,102 @@ pub(crate) fn change_tag(tx: &Connection, id: i64, key: &str, state: Option<bool
 }
 
 impl Catalog {
+    pub fn used_vocabulary(&self) -> Result<Vec<(String, String, String)>> {
+        let db = self.reader()?;
+        // Check the indexed sources in bulk. Memberships with legacy overrides
+        // use the same canonicalization and precedence as the sample rows.
+        let mut query = db.prepare(
+            "WITH active AS NOT MATERIALIZED (
+                SELECT m.library_id,m.asset_id,m.legacy_user
+                FROM library_assets m JOIN libraries l ON l.id=m.library_id
+                WHERE l.enabled AND NOT m.missing AND NOT m.excluded
+             ), candidates AS (
+                SELECT a.asset_id,a.legacy_user,x.tag_id,x.state
+                FROM asset_tags x JOIN active a USING(asset_id)
+                WHERE x.state<>'reject'
+                UNION ALL
+                SELECT a.asset_id,a.legacy_user,x.tag_id,'automatic'
+                FROM membership_tags x JOIN active a USING(library_id,asset_id)
+             ), used AS (
+                SELECT DISTINCT c.tag_id FROM candidates c
+                WHERE c.state='add'
+                   OR (coalesce(json_array_length(c.legacy_user,'$.overrides.rejected_tags'),0)=0
+                       AND NOT EXISTS (
+                           SELECT 1 FROM asset_tags r
+                           WHERE r.asset_id=c.asset_id AND r.tag_id=c.tag_id AND r.state='reject'
+                       ))
+             )
+             SELECT t.id,t.label,t.tag_group FROM used JOIN tags t ON t.id=used.tag_id",
+        )?;
+        let mut used = query
+            .query_map([], |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?))))?
+            .collect::<rusqlite::Result<BTreeMap<String, (String, String)>>>()?;
+        let mut legacy = db.prepare(
+            "SELECT m.asset_id,m.library_id,m.legacy_user
+             FROM library_assets m JOIN libraries l ON l.id=m.library_id
+             WHERE l.enabled AND NOT m.missing AND NOT m.excluded AND m.legacy_user IS NOT NULL
+               AND (trim(coalesce(m.legacy_user->>'$.tags',''))<>''
+                 OR json_array_length(m.legacy_user,'$.overrides.manual_tags')>0
+                 OR json_array_length(m.legacy_user,'$.overrides.rejected_tags')>0)",
+        )?;
+        let rows = legacy.query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get::<_, String>(2)?))
+        })?;
+        let mut definition = db.prepare_cached("SELECT label,tag_group FROM tags WHERE id=?1")?;
+        for row in rows {
+            let (asset, library, metadata) = row?;
+            for tag in effective(&db, asset, library, Some(&metadata), false)? {
+                if let std::collections::btree_map::Entry::Vacant(slot) = used.entry(tag.id) {
+                    let label = definition
+                        .query_row([slot.key()], |row| Ok((row.get(0)?, row.get(1)?)))
+                        .optional()?
+                        .unwrap_or((tag.label, tag.group));
+                    slot.insert(label);
+                }
+            }
+        }
+        let mut labels: Vec<_> = used
+            .into_iter()
+            .map(|(id, (label, group))| (id, label, group))
+            .collect();
+        labels.sort_by_cached_key(|(_, label, _)| label.to_lowercase());
+        Ok(labels)
+    }
+
+    pub fn filename_aliases(&self) -> Result<BTreeMap<String, Vec<String>>> {
+        let db = self.reader()?;
+        let mut query =
+            db.prepare("SELECT tag_id,term FROM filename_aliases ORDER BY tag_id,term")?;
+        let mut result = BTreeMap::<String, Vec<String>>::new();
+        for row in query.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })? {
+            let (tag, term) = row?;
+            result.entry(tag).or_default().push(term);
+        }
+        Ok(result)
+    }
+
+    pub fn set_filename_aliases(&self, tag: &str, raw: &str) -> Result<usize> {
+        let mut writer = self.writer()?;
+        let tx = writer.db.transaction()?;
+        tx.execute("DELETE FROM filename_aliases WHERE tag_id=?1", [tag])?;
+        for term in raw
+            .split([',', '\n'])
+            .map(alias_term)
+            .filter(|term| !term.is_empty())
+        {
+            tx.execute(
+                "INSERT OR IGNORE INTO filename_aliases VALUES (?1,?2)",
+                params![tag, term],
+            )?;
+        }
+        let count = update_alias_matches(&tx, tag)?;
+        bump(&tx, "browse")?;
+        tx.commit()?;
+        Ok(count)
+    }
+
     pub fn tags(&self, id: i64) -> Result<Vec<Tag>> {
         let db = self.reader()?;
         let (library,legacy) = db.query_row(
@@ -507,6 +847,38 @@ impl Catalog {
         ensure_label(&tx, &key)?;
         for &id in ids {
             change_tag(&tx, id, &key, state)?;
+            project_search(&tx, id)?;
+        }
+        bump(&tx, "browse")?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn edit_tags(&self, ids: &[i64], added: &str, removed: &str) -> Result<()> {
+        let parse = |text: &str| {
+            text.split([',', ';'])
+                .map(canonical_id)
+                .filter(|key| !key.is_empty())
+                .collect::<BTreeSet<_>>()
+        };
+        let added = parse(added);
+        let removed = parse(removed);
+        if added == removed {
+            return Ok(());
+        }
+        let mut writer = self.writer()?;
+        let tx = writer.db.transaction()?;
+        seed(&tx)?;
+        for tag in added.symmetric_difference(&removed) {
+            ensure_label(&tx, tag)?;
+        }
+        for &id in ids {
+            for tag in removed.difference(&added) {
+                change_tag(&tx, id, tag, Some(false))?;
+            }
+            for tag in added.difference(&removed) {
+                change_tag(&tx, id, tag, Some(true))?;
+            }
             project_search(&tx, id)?;
         }
         bump(&tx, "browse")?;

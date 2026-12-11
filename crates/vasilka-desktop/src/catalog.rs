@@ -34,19 +34,119 @@ pub struct Filters {
     pub tags: String,
     pub rejected: String,
     pub tag_tiles: [Vec<String>; 2],
-    pub tag_match_all: bool,
     pub single_type: bool,
     pub ranges: BTreeMap<String, (Option<f64>, Option<f64>)>,
 }
 
+#[derive(Clone, Copy)]
+enum TagFilter {
+    Include,
+    Exclude,
+    Tile(usize),
+}
+
 impl Filters {
-    pub(crate) fn search(&self, after_id: i64) -> Search {
-        let tag_groups = self.tags.split(';').map(tags).chain(self.tag_tiles.clone());
-        let tag_groups = if self.tag_match_all {
-            tag_groups.flatten().map(|tag| vec![tag]).collect()
+    pub(crate) fn tag_included(&self, id: &str) -> bool {
+        self.tag_tiles.iter().flatten().any(|tag| tag == id)
+            || self.tags.split([',', ';']).any(|tag| tag.trim() == id)
+    }
+
+    pub(crate) fn tag_excluded(&self, id: &str) -> bool {
+        self.rejected.split(',').any(|tag| tag.trim() == id)
+    }
+
+    pub(crate) fn clear_tags(&mut self) {
+        self.tags.clear();
+        self.rejected.clear();
+        self.tag_tiles = Default::default();
+    }
+
+    pub(crate) fn toggle_tag_tile(&mut self, group: usize, id: &str, exclude: bool) {
+        let active = if exclude {
+            self.tag_excluded(id)
         } else {
-            tag_groups.filter(|group| !group.is_empty()).collect()
+            self.tag_included(id)
         };
+        if self.single_type {
+            self.clear_tags();
+        } else {
+            for group in &mut self.tag_tiles {
+                group.retain(|tag| tag != id);
+            }
+            remove_tag(&mut self.tags, id, ';');
+            remove_tag(&mut self.rejected, id, ',');
+        }
+        if !active {
+            if exclude {
+                if !self.rejected.is_empty() {
+                    self.rejected.push(',');
+                }
+                self.rejected.push_str(id);
+            } else {
+                self.tag_tiles[group].push(id.to_owned());
+            }
+        }
+    }
+
+    pub(crate) fn limit_to_single_tag(&mut self, preferred: Option<&str>) {
+        if !self.single_type {
+            return;
+        }
+        let mut selections = self
+            .rejected
+            .split(',')
+            .map(|tag| (tag, TagFilter::Exclude))
+            .chain(
+                self.tags
+                    .split([',', ';'])
+                    .map(|tag| (tag, TagFilter::Include)),
+            )
+            .chain(self.tag_tiles.iter().enumerate().flat_map(|(group, tags)| {
+                tags.iter()
+                    .map(move |tag| (tag.as_str(), TagFilter::Tile(group)))
+            }))
+            .map(|(tag, kind)| (tag.trim(), kind))
+            .filter(|(tag, _)| !tag.is_empty());
+        let (Some(first), Some(second)) = (selections.next(), selections.next()) else {
+            return;
+        };
+        let (tag, kind) = std::iter::once(second)
+            .chain(selections)
+            .fold(first, |kept, current| {
+                if preferred == Some(kept.0) {
+                    kept
+                } else {
+                    current
+                }
+            });
+        let tag = tag.to_owned();
+        self.clear_tags();
+        match kind {
+            TagFilter::Include => self.tags = tag,
+            TagFilter::Exclude => self.rejected = tag,
+            TagFilter::Tile(group) => self.tag_tiles[group] = vec![tag],
+        }
+    }
+
+    pub(crate) fn retain_available_tag_tiles(
+        &mut self,
+        labels: &[(String, String, String)],
+    ) -> bool {
+        let previous = self.tag_tiles.iter().map(Vec::len).sum::<usize>();
+        for tiles in &mut self.tag_tiles {
+            tiles.retain(|tag| tag == "<no tag>" || labels.iter().any(|(id, _, _)| id == tag));
+        }
+        self.tag_tiles.iter().map(Vec::len).sum::<usize>() != previous
+    }
+
+    pub(crate) fn search(&self, after_id: i64) -> Search {
+        let tag_groups = self
+            .tags
+            .split(';')
+            .map(tags)
+            .chain(self.tag_tiles.clone())
+            .filter(|group| !group.is_empty())
+            .collect();
         Search {
             text: self.text.clone(),
             library: self.library,
@@ -65,6 +165,24 @@ impl Filters {
     }
 }
 
+fn remove_tag(input: &mut String, id: &str, separator: char) {
+    if input.split([',', ';']).any(|tag| tag.trim() == id) {
+        *input = input
+            .split(separator)
+            .filter_map(|group| {
+                let group = group
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|tag| *tag != id)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                (!group.is_empty()).then_some(group)
+            })
+            .collect::<Vec<_>>()
+            .join(&separator.to_string());
+    }
+}
+
 fn tags(text: &str) -> Vec<String> {
     text.split(',')
         .map(str::trim)
@@ -77,7 +195,6 @@ fn tags(text: &str) -> Vec<String> {
 #[serde(default)]
 pub struct Toolbar {
     pub playback: bool,
-    pub recording: bool,
     pub level: bool,
     pub waveform: bool,
     pub timeline: bool,
@@ -89,7 +206,6 @@ impl Default for Toolbar {
     fn default() -> Self {
         Self {
             playback: true,
-            recording: true,
             level: true,
             waveform: true,
             timeline: true,
@@ -121,18 +237,16 @@ pub struct Workspace {
     pub recognition_model: Option<PathBuf>,
     pub recognition_robust: bool,
     pub onnx_runtime: Option<PathBuf>,
-    pub record_seconds: u32,
-    pub record_immediate: bool,
-    pub record_threshold: f32,
     pub similar_weights: [f64; 5],
     pub similar_remembered: [f64; 5],
     pub explore_recents: Vec<PathBuf>,
     pub explore_root: Option<PathBuf>,
     pub explore_open: bool,
     pub explore_selection: Option<PathBuf>,
-    pub editor_open: bool,
+    pub show_edit_rail: bool,
     pub show_libraries: bool,
     pub show_projects: bool,
+    #[serde(rename = "tags_panel_open")]
     pub show_tags: bool,
     pub show_sample_view: bool,
     pub show_sample_list: bool,
@@ -140,7 +254,9 @@ pub struct Workspace {
     pub favorites_view: bool,
     pub favorite_reveal: bool,
     pub folder_sort: u8,
+    pub single_folder: bool,
     pub columns: Vec<(String, f32)>,
+    pub column_widths: BTreeMap<String, f32>,
     pub hidden_columns: Vec<String>,
     pub row_height: f32,
     pub project: Option<i64>,
@@ -169,16 +285,13 @@ impl Default for Workspace {
             recognition_model: None,
             recognition_robust: false,
             onnx_runtime: None,
-            record_seconds: 300,
-            record_immediate: false,
-            record_threshold: -60.0,
             similar_weights: [50.0; 5],
             similar_remembered: [50.0; 5],
             explore_recents: Vec::new(),
             explore_root: None,
             explore_open: false,
             explore_selection: None,
-            editor_open: false,
+            show_edit_rail: true,
             show_libraries: true,
             show_projects: false,
             show_tags: false,
@@ -188,6 +301,7 @@ impl Default for Workspace {
             favorites_view: false,
             favorite_reveal: false,
             folder_sort: 0,
+            single_folder: false,
             columns: [
                 ("Sample", 0.34),
                 ("Class", 0.10),
@@ -199,6 +313,7 @@ impl Default for Workspace {
             .into_iter()
             .map(|(name, width)| (name.into(), width))
             .collect(),
+            column_widths: BTreeMap::new(),
             hidden_columns: Vec::new(),
             row_height: 27.0,
             project: None,
@@ -254,6 +369,7 @@ pub struct Tree {
     pub inherits_legacy_colors: bool,
     pub tags: Vec<(String, String, String)>,
     pub synonyms: Vec<Vec<String>>,
+    pub filename_aliases: BTreeMap<String, Vec<String>>,
     pub excluded: BTreeMap<i64, Vec<PathBuf>>,
 }
 
@@ -279,8 +395,9 @@ impl Tree {
                 .map(|preference| (preference.path.clone(), preference))
                 .collect(),
             inherits_legacy_colors: db.inherits_legacy_folder_colors()?,
-            tags: db.vocabulary()?,
+            tags: db.used_vocabulary()?,
             synonyms: db.search_synonyms()?,
+            filename_aliases: db.filename_aliases()?,
             excluded,
         })
     }
@@ -321,8 +438,9 @@ pub enum Write {
     InheritLegacyColors(bool),
     TagFolder(i64, PathBuf, String),
     Tag(Vec<i64>, String, bool),
-    ReplaceTags(Vec<i64>, String),
+    EditTags(Vec<i64>, String, String),
     DefineTag(String, bool),
+    FilenameAliases(String, String),
     SearchSynonyms(Option<Vec<Vec<String>>>),
     Detach(i64),
     Save(Box<Workspace>, Option<Sender<()>>),
@@ -409,6 +527,8 @@ impl Workers {
                     .filter(|(version, _)| *version == 1)
                     .and_then(|(_, data)| serde_json::from_value(data).ok())
                     .unwrap_or_default();
+                workspace.filters.retain_available_tag_tiles(&tree.tags);
+                workspace.filters.limit_to_single_tag(None);
                 workspace.gain = workspace.gain.clamp(-60.0, 0.0);
                 if workspace.filters.library.is_some_and(|id| {
                     !tree
@@ -610,12 +730,15 @@ impl Workers {
                     Write::Tag(id, tag, value) => db
                         .set_tags(&id, &tag, Some(value))
                         .map(|_| "Tag updated".into()),
-                    Write::ReplaceTags(ids, raw) => db
-                        .replace_manual_tags(&ids, &raw)
-                        .map(|_| "Manual tags replaced".into()),
+                    Write::EditTags(ids, added, removed) => db
+                        .edit_tags(&ids, &added, &removed)
+                        .map(|_| "Tags updated".into()),
                     Write::DefineTag(label, instrument) => db
                         .define_tag(&label, instrument)
                         .map(|_| format!("Created tag {label}")),
+                    Write::FilenameAliases(tag, terms) => db
+                        .set_filename_aliases(&tag, &terms)
+                        .map(|count| format!("Filename rules saved · {count} matching samples")),
                     Write::SearchSynonyms(groups) => db
                         .set_search_synonyms(groups)
                         .map(|_| "Search synonyms saved".into()),
@@ -830,8 +953,7 @@ fn waveform(db: &Catalog, request: &WaveRequest, cancelled: &dyn Fn() -> bool) -
             .collect();
     }
     if wave.frames == 0 {
-        wave.notice = Some("Waveform pending. Refresh the library after analysis.".into());
-        return Ok(wave);
+        return transient_wave(request, cancelled);
     }
     let (start, end) = request.view.unwrap_or((0, wave.frames));
     let start = start.min(wave.frames - 1);
@@ -846,6 +968,13 @@ fn waveform(db: &Catalog, request: &WaveRequest, cancelled: &dyn Fn() -> bool) -
             }
             Err(error) => wave.notice = Some(format!("Exact PCM unavailable · {error}")),
         }
+    }
+
+    // The finest cached level only has one peak per 256 frames.
+    if end - start < 256 * 256
+        && let Ok(detail) = transient_wave(request, cancelled)
+    {
+        return Ok(detail);
     }
 
     let (mut level, mut step) = (0, 256_u64);
@@ -863,7 +992,7 @@ fn waveform(db: &Catalog, request: &WaveRequest, cancelled: &dyn Fn() -> bool) -
             wave.step = tile.frames_per_bin;
             wave.bins = tile.bins.into_iter().flatten().collect();
         }
-        Err(error) => wave.notice = Some(format!("Waveform unavailable · {error}")),
+        Err(_) => return transient_wave(request, cancelled),
     }
     Ok(wave)
 }
@@ -888,7 +1017,7 @@ fn exact(
 
 fn transient_wave(request: &WaveRequest, cancelled: &dyn Fn() -> bool) -> Result<Wave> {
     let path = &request.path;
-    let mut source = PcmSource::open_native(path)?;
+    let mut source = PcmSource::open(path)?;
     let info = source.info();
     let channels = info.channels.count();
     let known_frames = request.frames.or(info.frames);
@@ -1160,7 +1289,7 @@ mod tests {
 
     #[test]
     fn filtering_instruments_and_character_groups_uses_independent_alternatives() {
-        let mut filters = Filters {
+        let filters = Filters {
             tag_tiles: [
                 ["bright".into(), "dark".into()].to_vec(),
                 vec!["kicks".into()],
@@ -1172,13 +1301,33 @@ mod tests {
             filters.search(0).tag_groups,
             vec![vec!["bright", "dark"], vec!["kicks"]]
         );
-        filters.tag_match_all = true;
-        let search = filters.search(0);
-        assert_eq!(
-            search.tag_groups,
-            vec![vec!["bright"], vec!["dark"], vec!["kicks"]]
-        );
-        assert_eq!(search.reject_tags, vec!["silent"]);
+        assert_eq!(filters.search(0).reject_tags, vec!["silent"]);
+    }
+
+    #[test]
+    fn single_type_limits_both_tag_groups_to_one_selection() {
+        let mut filters = Filters {
+            tag_tiles: [vec!["bright".into(), "dark".into()], vec!["kicks".into()]],
+            rejected: "silent".into(),
+            single_type: true,
+            ..Default::default()
+        };
+        filters.limit_to_single_tag(Some("bright"));
+        assert_eq!(filters.search(0).tag_groups, vec![vec!["bright"]]);
+        assert!(filters.search(0).reject_tags.is_empty());
+
+        for (group, id) in [(0, "dark"), (1, "kicks"), (0, "tonal")] {
+            filters.toggle_tag_tile(group, id, false);
+            assert_eq!(filters.search(0).tag_groups, vec![vec![id]]);
+        }
+        filters.toggle_tag_tile(1, "kicks", true);
+        assert_eq!(filters.search(0).reject_tags, vec!["kicks"]);
+        assert!(filters.search(0).tag_groups.is_empty());
+        filters.toggle_tag_tile(0, "<no tag>", false);
+        assert!(filters.search(0).reject_tags.is_empty());
+        assert_eq!(filters.search(0).tag_groups, vec![vec!["<no tag>"]]);
+        filters.toggle_tag_tile(0, "<no tag>", false);
+        assert!(filters.search(0).tag_groups.is_empty());
     }
 
     #[test]

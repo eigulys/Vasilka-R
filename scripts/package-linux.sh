@@ -10,7 +10,7 @@ fi
 parent="$(dirname "$archive")"
 mkdir -p "$parent"
 package="$(mktemp -d "$parent/vasilka-package-XXXXXXXX")"
-cp "$build/vasilka-desktop" "$build/vasilka" "$build/sample-atlas" README.md "$package/"
+cp "$build/vasilka-desktop" "$build/vasilka" "$build/sample-atlas" README.md crates/vasilka-desktop/assets/OFL-LiberationSans.txt "$package/"
 printf '%s\n' '[Vasilka]' > "$package/portable.ini"
 if [ -n "${VASILKA_PACKAGE_FFMPEG_DIR:-}" ] || [ -n "${VASILKA_PACKAGE_ONNX_RUNTIME:-}" ]; then
     mkdir "$package/runtime"

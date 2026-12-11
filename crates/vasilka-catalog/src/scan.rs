@@ -6,6 +6,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
         mpsc,
     },
+    time::UNIX_EPOCH,
 };
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -15,15 +16,21 @@ use walkdir::{DirEntry, WalkDir};
 use crate::{
     Catalog, Result,
     analysis::{self, Analysis},
-    bump, folder, invalid, now,
+    bump, flp, folder, invalid, now,
     paths::{self, Stamp},
-    refresh_folder_counts, tags,
+    refresh_folder_counts, tags, tempo,
 };
 
 const BATCH: usize = 128;
 const DECODE: &str = "decode";
 const FILE_HASH: &str = "file-hash";
-const DECODE_SIGNATURE: &str = "media-v2/dsp-v1/peaks-v1/pcm-sha256/tags-v1";
+const DECODE_SIGNATURE: &str = "media-v2/dsp-v1/peaks-v1/pcm-sha256/tags-v1/tempo-v2";
+
+#[derive(Default)]
+struct Discovery {
+    folders: HashMap<PathBuf, i64>,
+    projects: flp::Projects,
+}
 
 pub struct IndexOptions<'a> {
     pub force: bool,
@@ -219,7 +226,7 @@ impl Catalog {
         };
         report.library_id = Some(library);
         let exclusions = exclusions(&writer.db, library)?;
-        let mut folders = HashMap::new();
+        let mut discovery = Discovery::default();
         let mut candidates = Vec::with_capacity(BATCH);
         if let Some(path) = only {
             candidates.push(path.to_path_buf());
@@ -262,7 +269,7 @@ impl Catalog {
                     (library, epoch),
                     &root,
                     &mut batch,
-                    &mut folders,
+                    &mut discovery,
                     options.force,
                     &mut report,
                 )?;
@@ -276,7 +283,7 @@ impl Catalog {
             (library, epoch),
             &root,
             &mut batch,
-            &mut folders,
+            &mut discovery,
             options.force,
             &mut report,
         )?;
@@ -625,7 +632,7 @@ fn commit_discovery(
     scope: (i64, i64),
     root: &Path,
     batch: &mut Vec<Discovered>,
-    folders: &mut HashMap<PathBuf, i64>,
+    discovery: &mut Discovery,
     force: bool,
     report: &mut IndexReport,
 ) -> Result<()> {
@@ -633,6 +640,7 @@ fn commit_discovery(
         return Ok(());
     }
     let (library, epoch) = scope;
+    let folders = &mut discovery.folders;
     let tx = db.transaction()?;
     for entry in batch.drain(..) {
         let path = &entry.path;
@@ -686,18 +694,56 @@ fn commit_discovery(
                 "INSERT INTO assets(path_key,path,display_path,filename,file_identity,size,mtime_ns,added)
                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8) RETURNING id",
             )?.query_row(params![key,paths::encode(path),display,filename,entry.stamp.identity,entry.stamp.size,entry.stamp.mtime,now()],|r| r.get(0))?;
-            tx.prepare_cached("INSERT INTO search_docs VALUES (?1,?2)")?
-                .execute(params![
-                    id,
-                    crate::search::fold(&format!("{filename} {display}"))
-                ])?;
+            tags::refresh_filename_aliases(&tx, id, path)?;
+            tags::project_search(&tx, id)?;
             id
         };
+        let folder_bpm = analysis::folder_bpm(path, root);
+        let (flp_bpm, flp_candidates, flp_metadata) =
+            match discovery.projects.associate(path, folder_bpm) {
+                Some(association) => {
+                    let metadata = Some(serde_json::to_string(&flp::FlMetadata {
+                        projects: association.projects,
+                        creation: sample_creation(&tx, path)?,
+                    })?);
+                    match association.tempo {
+                        flp::Tempo::Project(bpm) => (Some(bpm), None, metadata),
+                        flp::Tempo::Candidates(bpms) => {
+                            (None, Some(serde_json::to_string(&bpms)?), metadata)
+                        }
+                    }
+                }
+                None => (None, None, None),
+            };
         let context:Option<i64>=tx.prepare_cached(
-            "INSERT INTO library_assets(library_id,asset_id,folder_id,seen_epoch,folder_bpm) VALUES (?1,?2,?3,?4,?5)
-             ON CONFLICT(library_id,asset_id) DO UPDATE SET folder_id=?3,seen_epoch=?4,missing=0,excluded=0,folder_bpm=?5
+            "INSERT INTO library_assets(library_id,asset_id,folder_id,seen_epoch,folder_bpm,flp_bpm,flp_candidates,flp_metadata)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
+             ON CONFLICT(library_id,asset_id) DO UPDATE SET folder_id=?3,seen_epoch=?4,missing=0,excluded=0,
+                 folder_bpm=?5,flp_bpm=?6,flp_candidates=?7,flp_metadata=?8,flp_loop=0
              RETURNING context_generation",
-        )?.query_row(params![library,id,folder_id,epoch,analysis::folder_bpm(path,root)],|r|r.get(0))?;
+        )?.query_row(params![library,id,folder_id,epoch,folder_bpm,flp_bpm,flp_candidates,flp_metadata],|r|r.get(0))?;
+        tags::sync_fl_membership(&tx, id, library, flp_metadata.is_some())?;
+        if (flp_bpm.is_some() || flp_candidates.is_some()) && indexed.is_some() {
+            let evidence = tx.prepare_cached(
+                "SELECT coalesce(1.0*(m.loop_end-m.loop_start)/m.rate, 1.0*m.frames/m.rate, 0.0),d.rms,d.detected_bpm
+                 FROM assets a JOIN media m ON m.asset_id=a.id AND m.generation=a.generation
+                 JOIN descriptors d ON d.asset_id=a.id AND d.generation=a.generation WHERE a.id=?1",
+            )?.query_row([id], |r| Ok(TempoEvidence {
+                seconds: r.get(0)?,
+                rms: r.get::<_, Option<f64>>(1)?.unwrap_or(-120.0),
+                detected: r.get(2)?,
+            })).optional()?;
+            if let Some(evidence) = evidence {
+                update_flp_tempo(
+                    &tx,
+                    id,
+                    library,
+                    flp_bpm,
+                    flp_candidates.as_deref(),
+                    evidence,
+                )?;
+            }
+        }
         if context.is_none() && indexed.is_some() {
             let ready: Option<(i64, Option<f64>)> = tx
                 .prepare_cached(
@@ -718,6 +764,49 @@ fn commit_discovery(
     bump(&tx, "browse")?;
     tx.commit()?;
     Ok(())
+}
+
+fn sample_creation(db: &Connection, path: &Path) -> Result<Option<flp::SampleCreation>> {
+    use flp::{CreationSource, SampleCreation};
+
+    if let Some(year) = vasilka_media::wave_creation_year(path) {
+        return Ok(Some(SampleCreation {
+            year,
+            source: CreationSource::AudioMetadata,
+        }));
+    }
+    let Ok(metadata) = path.metadata() else {
+        return Ok(None);
+    };
+    let created = metadata
+        .created()
+        .ok()
+        .map(|time| (time, CreationSource::FileCreation));
+    let modified = metadata
+        .modified()
+        .ok()
+        .map(|time| (time, CreationSource::FileModification));
+    // Copying a file can reset its creation time while retaining an older modification time.
+    let Some((time, source)) = created
+        .into_iter()
+        .chain(modified)
+        .min_by_key(|(time, _)| *time)
+    else {
+        return Ok(None);
+    };
+    let seconds = match time.duration_since(UNIX_EPOCH) {
+        Ok(duration) => duration.as_secs() as i64,
+        Err(before_epoch) => {
+            let duration = before_epoch.duration();
+            -(duration.as_secs() as i64) - i64::from(duration.subsec_nanos() > 0)
+        }
+    };
+    let year = db
+        .prepare_cached("SELECT cast(strftime('%Y', ?1, 'unixepoch') as integer)")?
+        .query_row([seconds], |row| row.get::<_, Option<u16>>(0))?;
+    Ok(year
+        .filter(|year| *year >= 1000)
+        .map(|year| SampleCreation { year, source }))
 }
 
 fn find_rename(db: &Connection, entry: &Discovered) -> Result<Option<i64>> {
@@ -745,6 +834,7 @@ fn find_rename(db: &Connection, entry: &Discovered) -> Result<Option<i64>> {
 }
 
 fn project_search_after_rename(db: &Connection, id: i64, path: &Path) -> Result<()> {
+    tags::refresh_filename_aliases(db, id, path)?;
     tags::project_search(db, id)?;
     db.execute(
         "UPDATE project_items SET source=?2 WHERE asset_id=?1",
@@ -847,6 +937,117 @@ fn hash(
     Ok(())
 }
 
+pub(crate) fn refresh_sample_metadata(db: &Connection) -> Result<()> {
+    tags::seed(db)?;
+    let mut statement = db.prepare(
+        "SELECT a.id,a.path,a.generation,
+            coalesce(1.0*m.frames/m.rate,0),m.loop_start IS NOT NULL AND m.loop_end IS NOT NULL,
+            d.sample_class,d.class_source,d.generation,d.rms,d.harmonicity,d.bpm_confidence,
+            d.stated_bpm,d.detected_bpm,d.revision
+         FROM assets a LEFT JOIN media m ON m.asset_id=a.id AND m.generation=a.generation
+         LEFT JOIN descriptors d ON d.asset_id=a.id AND d.generation=a.generation",
+    )?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let id: i64 = row.get(0)?;
+        let path = paths::decode(&row.get::<_, Vec<u8>>(1)?);
+        let generation: i64 = row.get(2)?;
+        let rms: Option<f64> = row.get(8)?;
+        if rms.is_none_or(|rms| rms >= -100.0)
+            && tags::add_filename_hints(db, id, &path, generation)?
+        {
+            tags::project_search(db, id)?;
+        }
+        let source: Option<String> = row.get(6)?;
+        let class: Option<String> = row.get(5)?;
+        let revision: Option<String> = row.get(13)?;
+        if class.as_deref() == Some("loop")
+            || row.get::<_, Option<i64>>(7)?.is_none()
+            || source
+                .as_deref()
+                .is_some_and(|source| matches!(source, "filename" | "manual"))
+        {
+            continue;
+        }
+        let dsp = analysis::Descriptors {
+            rms: rms.unwrap_or(-100.0),
+            harmonicity: row.get(9)?,
+            bpm_confidence: row.get(10)?,
+            stated_bpm: row.get(11)?,
+            detected_bpm: row.get(12)?,
+            ..Default::default()
+        };
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+        let (class, source) = analysis::sample_class(&stem, row.get(4)?, row.get(3)?, &dsp);
+        if class != "loop" {
+            continue;
+        }
+        db.prepare_cached(
+            "UPDATE descriptors SET sample_class=?2,class_source=?3,bpm=coalesce(stated_bpm,detected_bpm,bpm),
+                bpm_source=CASE WHEN stated_bpm IS NOT NULL THEN 'filename'
+                    WHEN detected_bpm IS NOT NULL THEN 'audio-autocorrelation' ELSE bpm_source END WHERE asset_id=?1",
+        )?.execute(params![id, class, source])?;
+        if revision.as_deref() == Some(analysis::VERSION)
+            && let Some(bpm) = dsp.stated_bpm.or(dsp.detected_bpm)
+        {
+            let blob: Option<Vec<u8>> = db.prepare_cached(
+                "SELECT vector FROM features WHERE asset_id=?1 AND generation=?2 AND version=?3 AND model=''",
+            )?.query_row(params![id, generation, analysis::VERSION], |r| r.get(0)).optional()?;
+            if let Some(mut features) =
+                blob.and_then(|blob| analysis::load_vector(&blob, &analysis::DIMS))
+            {
+                features[5] = (bpm / 250.0) as f32;
+                db.prepare_cached(
+                    "UPDATE features SET vector=?4
+                    WHERE asset_id=?1 AND generation=?2 AND version=?3 AND model=''",
+                )?
+                .execute(params![
+                    id,
+                    generation,
+                    analysis::VERSION,
+                    analysis::vector_blob(&features)
+                ])?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct TempoEvidence {
+    seconds: f64,
+    rms: f64,
+    detected: Option<f64>,
+}
+
+fn update_flp_tempo(
+    db: &Connection,
+    asset: i64,
+    library: i64,
+    bpm: Option<f64>,
+    candidates: Option<&str>,
+    evidence: TempoEvidence,
+) -> Result<()> {
+    let bpm = match candidates {
+        Some(json) => flp::resolve(
+            &serde_json::from_str::<Vec<f64>>(json)?,
+            evidence.seconds,
+            evidence.detected,
+        ),
+        None => bpm,
+    };
+    let loop_length = evidence.rms > -65.0
+        && bpm.is_some_and(|bpm| {
+            tempo::bar_fit(evidence.seconds, bpm)
+                .is_some_and(|error| evidence.seconds * bpm / 240.0 > 1.5 || error < 0.003)
+        });
+    db.prepare_cached(
+        "UPDATE library_assets SET flp_bpm=?3,flp_loop=?4 WHERE asset_id=?1 AND library_id=?2",
+    )?
+    .execute(params![asset, library, bpm, loop_length])?;
+    Ok(())
+}
+
 fn publish(db: &Connection, work: &Work, value: &Analysis) -> Result<()> {
     let m = &value.media;
     let d = &value.dsp;
@@ -894,17 +1095,42 @@ fn publish(db: &Connection, work: &Work, value: &Analysis) -> Result<()> {
             now()
         ])?;
     }
-    db.prepare_cached("DELETE FROM asset_tags WHERE asset_id=?1 AND state='automatic' AND (provenance!='clap' OR generation<>?2)")?
+    db.prepare_cached("DELETE FROM asset_tags WHERE asset_id=?1 AND state='automatic' AND provenance!='filename-rule' AND (provenance!='clap' OR generation<>?2)")?
         .execute(params![work.id,work.generation])?;
     let mut insert = db.prepare_cached("INSERT INTO asset_tags(asset_id,tag_id,provenance,state,generation) VALUES (?1,?2,?3,'automatic',?4)")?;
     for (tag, source) in tags::automatic(&work.path, value) {
         insert.execute(params![work.id, tag, source, work.generation])?;
     }
-    let mut memberships=db.prepare_cached("SELECT la.library_id,l.root FROM library_assets la JOIN libraries l ON l.id=la.library_id WHERE la.asset_id=?1")?;
-    for membership in memberships.query_map([work.id], |r| {
-        Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
-    })? {
-        let (library, root) = membership?;
+    let evidence = TempoEvidence {
+        seconds: (left
+            .zip(right)
+            .map_or(m.frames, |(left, right)| right - left)) as f64
+            / f64::from(m.rate),
+        rms: d.rms,
+        detected: d.detected_bpm,
+    };
+    let mut memberships=db.prepare_cached("SELECT la.library_id,l.root,la.flp_bpm,la.flp_candidates FROM library_assets la JOIN libraries l ON l.id=la.library_id WHERE la.asset_id=?1")?;
+    let memberships = memberships
+        .query_map([work.id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, Vec<u8>>(1)?,
+                r.get::<_, Option<f64>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (library, root, flp_bpm, candidates) in memberships {
+        if flp_bpm.is_some() || candidates.is_some() {
+            update_flp_tempo(
+                db,
+                work.id,
+                library,
+                flp_bpm,
+                candidates.as_deref(),
+                evidence,
+            )?;
+        }
         let root = paths::decode(&root);
         tags::membership(
             db,

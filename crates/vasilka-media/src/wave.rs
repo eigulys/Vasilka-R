@@ -18,6 +18,78 @@ pub struct WaveMarkers {
     pub cues: Vec<Cue>,
 }
 
+/// Read the Broadcast WAV origination date or the RIFF INFO creation date.
+pub fn wave_creation_year(path: &Path) -> Option<u16> {
+    let mut file = File::open(path).ok()?;
+    let mut header = [0; 12];
+    file.read_exact(&mut header).ok()?;
+    if &header[..4] != b"RIFF" || &header[8..] != b"WAVE" {
+        return None;
+    }
+    let end = file
+        .metadata()
+        .ok()?
+        .len()
+        .min(u64::from(word(&header, 4)) + 8);
+    let mut info_year = None;
+    while file.stream_position().ok()? + 8 <= end {
+        let mut chunk = [0; 8];
+        file.read_exact(&mut chunk).ok()?;
+        let length = u64::from(word(&chunk, 4));
+        let start = file.stream_position().ok()?;
+        if length > end - start {
+            break;
+        }
+        match &chunk[..4] {
+            b"bext" if length >= 330 => {
+                file.seek_relative(320).ok()?;
+                let mut date = [0; 10];
+                file.read_exact(&mut date).ok()?;
+                if let Some(year) = date_year(&date) {
+                    return Some(year);
+                }
+            }
+            b"LIST" if (12..=1_048_576).contains(&length) && info_year.is_none() => {
+                let mut kind = [0; 4];
+                file.read_exact(&mut kind).ok()?;
+                if &kind == b"INFO" {
+                    while file.stream_position().ok()? + 8 <= start + length {
+                        file.read_exact(&mut chunk).ok()?;
+                        let size = u64::from(word(&chunk, 4));
+                        let field = file.stream_position().ok()?;
+                        if size > start + length - field {
+                            break;
+                        }
+                        if &chunk[..4] == b"ICRD" && size >= 4 {
+                            let mut date = [0; 10];
+                            file.read_exact(&mut date[..size.min(10) as usize]).ok()?;
+                            info_year = date_year(&date);
+                            break;
+                        }
+                        file.seek(SeekFrom::Start(field + size + size % 2)).ok()?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        file.seek(SeekFrom::Start(start + length + length % 2))
+            .ok()?;
+    }
+    info_year
+}
+
+fn date_year(date: &[u8]) -> Option<u16> {
+    let year = std::str::from_utf8(date.get(..4)?)
+        .ok()?
+        .parse::<u16>()
+        .ok()?;
+    ((1000..=9999).contains(&year)
+        && date
+            .get(4)
+            .is_none_or(|separator| matches!(separator, 0 | b'-' | b':' | b'/' | b' ')))
+    .then_some(year)
+}
+
 pub fn wave_markers(path: &Path) -> io::Result<WaveMarkers> {
     let mut file = File::open(path)?;
     let mut header = [0; 12];
@@ -157,6 +229,7 @@ pub(crate) fn vorbis_payload(path: &Path) -> io::Result<Option<RiffPayload>> {
                 file.seek(SeekFrom::Start(start))?;
                 return Ok(Some(RiffPayload {
                     file,
+                    header: None,
                     start,
                     size,
                     position: 0,
@@ -169,8 +242,70 @@ pub(crate) fn vorbis_payload(path: &Path) -> io::Result<Option<RiffPayload>> {
     Ok(None)
 }
 
+/// Some older editors pad a standard float fmt chunk to 20 bytes.
+/// Present a standard header over the original audio payload.
+pub(crate) fn padded_float_payload(path: &Path) -> io::Result<Option<RiffPayload>> {
+    let mut file = File::open(path)?;
+    let mut riff = [0; 12];
+    file.read_exact(&mut riff)?;
+    if &riff[..4] != b"RIFF" || &riff[8..] != b"WAVE" {
+        return Ok(None);
+    }
+    let end = file.metadata()?.len().min(u64::from(word(&riff, 4)) + 8);
+    let mut format = None;
+    while file.stream_position()? + 8 <= end {
+        let mut chunk = [0; 8];
+        file.read_exact(&mut chunk)?;
+        let size = word(&chunk, 4);
+        let start = file.stream_position()?;
+        if u64::from(size) > end - start {
+            return Ok(None);
+        }
+        match &chunk[..4] {
+            b"fmt " => {
+                let mut fmt = [0; 20];
+                if size != 20 {
+                    return Ok(None);
+                }
+                file.read_exact(&mut fmt)?;
+                if fmt[..2] != [3, 0] || fmt[16..] != [0; 4] {
+                    return Ok(None);
+                }
+                format = Some(fmt);
+            }
+            b"data" => {
+                let Some(fmt) = format else { return Ok(None) };
+                let Some(riff_size) = size.checked_add(36) else {
+                    return Ok(None);
+                };
+                let mut header = [0; 44];
+                header[..12].copy_from_slice(&riff);
+                header[4..8].copy_from_slice(&riff_size.to_le_bytes());
+                header[12..16].copy_from_slice(b"fmt ");
+                header[16..20].copy_from_slice(&16_u32.to_le_bytes());
+                header[20..36].copy_from_slice(&fmt[..16]);
+                header[36..40].copy_from_slice(b"data");
+                header[40..44].copy_from_slice(&size.to_le_bytes());
+                return Ok(Some(RiffPayload {
+                    file,
+                    header: Some(header),
+                    start,
+                    size: u64::from(size) + header.len() as u64,
+                    position: 0,
+                }));
+            }
+            _ => {}
+        }
+        file.seek(SeekFrom::Start(
+            start + u64::from(size) + u64::from(size % 2),
+        ))?;
+    }
+    Ok(None)
+}
+
 pub(crate) struct RiffPayload {
     file: File,
+    header: Option<[u8; 44]>,
     start: u64,
     size: u64,
     position: u64,
@@ -178,7 +313,16 @@ pub(crate) struct RiffPayload {
 
 impl Read for RiffPayload {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let limit = (self.size.saturating_sub(self.position)).min(buffer.len() as u64) as usize;
+        if let Some(header) = &self.header
+            && self.position < header.len() as u64
+        {
+            let start = self.position as usize;
+            let count = buffer.len().min(header.len() - start);
+            buffer[..count].copy_from_slice(&header[start..start + count]);
+            self.position += count as u64;
+            return Ok(count);
+        }
+        let limit = (self.size - self.position).min(buffer.len() as u64) as usize;
         let size = self.file.read(&mut buffer[..limit])?;
         self.position += size as u64;
         Ok(size)
@@ -194,7 +338,10 @@ impl Seek for RiffPayload {
         }
         .filter(|&position| position <= self.size)
         .ok_or_else(|| io::Error::other("seek outside RIFF audio payload"))?;
-        self.file.seek(SeekFrom::Start(self.start + target))?;
+        let header_len = self.header.as_ref().map_or(0, |header| header.len() as u64);
+        self.file.seek(SeekFrom::Start(
+            self.start + target.saturating_sub(header_len),
+        ))?;
         self.position = target;
         Ok(target)
     }

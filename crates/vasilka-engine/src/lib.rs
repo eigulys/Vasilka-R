@@ -2,8 +2,6 @@
 
 //! The callback-side renderer consumes ready PCM and reports scheduled spans.
 
-pub mod capture;
-pub mod capture_device;
 pub mod transport;
 pub mod worker;
 

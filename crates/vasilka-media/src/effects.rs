@@ -110,6 +110,43 @@ fn envelope_value(
 }
 
 impl Clip {
+    pub fn apply_with_mix(
+        &mut self,
+        range: Range<usize>,
+        effect: &Effect,
+        mix: &[EnvelopePoint],
+    ) -> crate::editing::Result<()> {
+        if mix.is_empty() {
+            return self.apply(range, effect);
+        }
+        let channels = self.channels;
+        let frames = self.frames();
+        if range.is_empty()
+            || range.end > frames
+            || matches!(effect, Effect::TrimSilence(_) | Effect::Envelopes(_))
+        {
+            return Err(
+                io::Error::other("Dry/wet requires a valid, unchanged sample range").into(),
+            );
+        }
+        let samples = range.start * channels..range.end * channels;
+        let dry = self.data[samples.clone()].to_vec();
+        self.apply(range.clone(), effect)?;
+        let mut cursor = 0;
+        for (index, (wet, dry)) in self.data[samples]
+            .chunks_exact_mut(channels)
+            .zip(dry.chunks_exact(channels))
+            .enumerate()
+        {
+            let position = (range.start + index) as f32 / (frames - 1).max(1) as f32;
+            let amount = envelope_value(mix, position, &mut cursor, (0.0, 1.0), 1.0);
+            for (wet, &dry) in wet.iter_mut().zip(dry) {
+                *wet = dry + (*wet - dry) * amount;
+            }
+        }
+        Ok(())
+    }
+
     pub fn apply(&mut self, range: Range<usize>, effect: &Effect) -> crate::editing::Result<()> {
         if range.is_empty() || range.end > self.frames() {
             return Err(io::Error::other("Choose a valid sample range").into());
@@ -184,33 +221,8 @@ impl Clip {
                 }
             }
             Effect::TrimSilence(db) => {
-                if self.markers.forward_loop.is_some() {
-                    return Err(
-                        io::Error::other("Trim Silence is disabled for looped audio").into(),
-                    );
-                }
-                let threshold = db_gain(db);
-                let mut voiced = data
-                    .chunks_exact(channels)
-                    .enumerate()
-                    .filter(|(_, frame)| peak(frame) >= threshold);
-                if let Some((first, _)) = voiced.next() {
-                    let last = voiced.next_back().map_or(first, |(position, _)| position);
-                    let window = (rate / 50) as usize;
-                    let first = first + range.start;
-                    let last = last + range.start + 1;
-                    let start = (0..=first)
-                        .rev()
-                        .take(window + 1)
-                        .find(|&at| shared_crossing(self, at))
-                        .unwrap_or(0);
-                    let end = (last..self.frames())
-                        .take(window + 1)
-                        .find(|&at| shared_crossing(self, at))
-                        .unwrap_or(self.frames());
-                    if start < end && end - start >= 2 {
-                        self.crop(start..end);
-                    }
+                if let Some(cut) = self.trim_silence_range(range, db) {
+                    self.crop(cut);
                 }
             }
             Effect::Eq(ref bands, oversampling) => {
@@ -255,6 +267,7 @@ impl Clip {
                 limiter,
                 auto,
             } => {
+                let input_peak = peak(data);
                 let lookahead = (rate / 200).max(1) as usize;
                 let threshold = db_gain(threshold);
                 let release = (-1.0 / (release_ms.max(1.0) * rate as f32 / 1000.0)).exp();
@@ -286,6 +299,12 @@ impl Clip {
                     };
                     scale(&mut data[at * channels..(at + 1) * channels], gain);
                 }
+                if auto {
+                    let compressed_peak = peak(data);
+                    if compressed_peak > 0.0 && compressed_peak < input_peak {
+                        scale(data, input_peak / compressed_peak);
+                    }
+                }
                 if limiter {
                     let ceiling = db_gain(-0.3);
                     let drive = db_gain(squash);
@@ -301,25 +320,62 @@ impl Clip {
                         );
                     }
                 }
-                if auto {
-                    let level = peak(data);
-                    if level > 0.0 {
-                        scale(data, db_gain(if limiter { -0.3 } else { 0.0 }) / level);
-                    }
-                }
             }
         }
         self.validate()?;
         Ok(())
     }
 
+    pub fn trim_silence_range(&self, range: Range<usize>, db: f32) -> Option<Range<usize>> {
+        if range.is_empty() || range.end > self.frames() {
+            return None;
+        }
+        let threshold = db_gain(db);
+        let mut voiced = self.data[range.start * self.channels..range.end * self.channels]
+            .chunks_exact(self.channels)
+            .enumerate()
+            .filter(|(_, frame)| peak(frame) >= threshold);
+        let active = voiced.next().map(|(first, _)| {
+            let last = voiced.next_back().map_or(first, |(position, _)| position);
+            (first + range.start, last + range.start + 1)
+        });
+        let protected = self
+            .markers
+            .forward_loop
+            .map(|(a, b)| (a as usize, b as usize));
+        let (first, last) = match (active, protected) {
+            (Some((a, b)), Some((first, last))) => (a.min(first), b.max(last)),
+            (active, protected) => active.or(protected)?,
+        };
+        let window = (self.rate / 50) as usize;
+        let start = (0..=first)
+            .rev()
+            .take(window + 1)
+            .find(|&at| shared_crossing(self, at))
+            .unwrap_or(first);
+        let end = (last..=self.frames())
+            .take(window + 1)
+            .find(|&at| shared_crossing(self, at))
+            .unwrap_or(last);
+        (end - start >= 2).then_some(start..end)
+    }
+
     pub fn loop_crossfade(&mut self, milliseconds: f32) -> io::Result<()> {
+        if let Some(head) = self.blend_loop_tail(milliseconds)? {
+            self.delete(head);
+        }
+        Ok(())
+    }
+
+    /// Blend the loop tail for audition and return the overlapped head range.
+    /// Playback can skip that range when repeating without changing editor coordinates.
+    pub fn blend_loop_tail(&mut self, milliseconds: f32) -> io::Result<Option<Range<usize>>> {
         let Some((start, end)) = self.markers.forward_loop else {
-            return Ok(());
+            return Ok(None);
         };
         let overlap = (milliseconds.max(0.0) * self.rate as f32 / 1000.0).round() as u64;
         if overlap == 0 {
-            return Ok(());
+            return Ok(None);
         }
         if overlap > (end - start) / 4 {
             return Err(io::Error::other(
@@ -335,8 +391,7 @@ impl Clip {
                 self.data[tail] = self.data[tail] * (1.0 - wet) + self.data[head] * wet;
             }
         }
-        self.delete(start..start + overlap);
-        Ok(())
+        Ok(Some(start..start + overlap))
     }
 }
 
@@ -374,7 +429,8 @@ fn coefficients(band: Band, rate: u32, source_rate: u32) -> ([f64; 3], [f64; 3])
     let omega = 2.0 * std::f64::consts::PI * frequency / f64::from(rate);
     let (sin, cos) = omega.sin_cos();
     let alpha = sin / (2.0 * f64::from(band.q).clamp(0.1, 20.0));
-    let a = 10.0_f64.powf(f64::from(band.db) / 40.0);
+    // Both passes use half the requested bell gain in dB.
+    let a = 10.0_f64.powf(f64::from(band.db) / 80.0);
     let g = (omega / 2.0).tan();
     let k = 1.0 / (1.0 + g);
     match band.kind {
@@ -388,7 +444,7 @@ fn coefficients(band: Band, rate: u32, source_rate: u32) -> ([f64; 3], [f64; 3])
 }
 
 pub fn response_db(bands: &[Band], rate: u32, oversampling: u32, hz: f32) -> f32 {
-    let effective = rate.saturating_mul(oversampling.max(1));
+    let effective = rate.saturating_mul(oversampling.clamp(1, 8));
     let omega = 2.0 * std::f64::consts::PI * f64::from(hz) / f64::from(effective);
     let z = Complex::from_polar(1.0, -omega);
     let z2 = z * z;
@@ -607,6 +663,90 @@ pub fn spectrum(clip: &Clip, width: usize, height: usize) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trim_silence_preserves_every_loop_frame_and_translates_cues() {
+        let mut clip = Clip {
+            data: [vec![0.0; 20], vec![0.4; 4], vec![0.0; 56]].concat(),
+            channels: 1,
+            rate: 8000,
+            markers: crate::WaveMarkers {
+                forward_loop: Some((26, 42)),
+                cues: vec![crate::Cue {
+                    id: 1,
+                    frame: 34,
+                    label: None,
+                }],
+                ..Default::default()
+            },
+        };
+        let expected = clip.data[26..42].to_vec();
+        clip.apply(0..clip.frames(), &Effect::TrimSilence(-20.0))
+            .unwrap();
+        let (start, end) = clip.markers.forward_loop.unwrap();
+        assert!(clip.frames() < 30);
+        assert_eq!(&clip.data[start as usize..end as usize], expected);
+        assert_eq!(clip.markers.cues[0].frame, start + 8);
+    }
+
+    #[test]
+    fn bell_response_and_processed_signal_match_requested_boost_and_cut() {
+        let original = Clip {
+            data: (0..4096)
+                .map(|i| (std::f32::consts::TAU * i as f32 / 8.0).sin() * 0.02)
+                .collect(),
+            rate: 8000,
+            channels: 1,
+            markers: Default::default(),
+        };
+        for db in [-24.0, 24.0] {
+            let band = Band {
+                enabled: true,
+                kind: Filter::Bell,
+                hz: 1000.0,
+                db,
+                q: 0.707,
+            };
+            assert!((response_db(&[band], 8000, 4, 1000.0) - db).abs() < 0.001);
+            let mut wet = original.clone();
+            wet.apply(0..wet.frames(), &Effect::Eq(vec![band], 1))
+                .unwrap();
+            let measured =
+                20.0 * (peak(&wet.data[1024..3072]) / peak(&original.data[1024..3072])).log10();
+            assert!((measured - db).abs() < 0.01, "{measured}");
+        }
+    }
+
+    #[test]
+    fn auto_gain_only_compensates_compression_and_limiter_keeps_its_ceiling() {
+        let dry = Clip {
+            data: vec![0.5; 128],
+            channels: 1,
+            rate: 8000,
+            markers: Default::default(),
+        };
+        let render = |threshold, auto, limiter, squash| {
+            let mut clip = dry.clone();
+            clip.apply(
+                0..clip.frames(),
+                &Effect::Dynamics {
+                    threshold,
+                    ratio: 4.0,
+                    release_ms: 65.0,
+                    squash,
+                    limiter,
+                    auto,
+                },
+            )
+            .unwrap();
+            peak(&clip.data)
+        };
+        assert_eq!(render(0.0, true, true, 0.0), 0.5);
+        let expected = 0.5 * (db_gain(-20.0) / 0.5).powf(0.75);
+        assert!((render(-20.0, false, false, 0.0) - expected).abs() < 1e-6);
+        assert!((render(-20.0, true, false, 0.0) - 0.5).abs() < 1e-6);
+        assert!((render(-20.0, true, true, 12.0) - db_gain(-0.3)).abs() < 1e-6);
+    }
 
     #[test]
     fn forward_backward_pass_filter_is_six_db_down_at_cutoff() {

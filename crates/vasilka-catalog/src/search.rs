@@ -154,6 +154,8 @@ pub struct AssetRow {
     pub noisiness: Option<f64>,
     pub state: String,
     pub tags: Vec<Tag>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fl_studio: Option<crate::FlMetadata>,
 }
 
 pub fn fold(text: &str) -> String {
@@ -271,8 +273,10 @@ pub(crate) fn asset_select(fts: bool) -> String {
     } else {
         "FROM assets a"
     };
-    let class = "coalesce(u.sample_class,CASE lower(json_extract(la.legacy_user,'$.overrides.sound_class'))
-        WHEN 'loop' THEN 'loop' WHEN 'oneshot' THEN 'one-shot' WHEN 'one-shot' THEN 'one-shot' END,d.sample_class)";
+    let class =
+        "coalesce(u.sample_class,CASE lower(json_extract(la.legacy_user,'$.overrides.sound_class'))
+        WHEN 'loop' THEN 'loop' WHEN 'oneshot' THEN 'one-shot' WHEN 'one-shot' THEN 'one-shot' END,
+        CASE WHEN la.flp_loop AND d.class_source='default' THEN 'loop' ELSE d.sample_class END)";
     let manual_bpm = "coalesce(u.bpm,json_extract(la.legacy_user,'$.overrides.bpm'))";
     format!(
         "SELECT a.id,la.library_id,la.folder_id,a.display_path,a.path,a.filename,a.size,a.mtime_ns,
@@ -280,10 +284,14 @@ pub(crate) fn asset_select(fts: bool) -> String {
             CASE WHEN u.favorite IS NULL THEN json_extract(la.legacy_user,'$.favorite_added') ELSE u.favorite_added END AS order_favorite_time,
             coalesce(u.hidden,json_extract(la.legacy_user,'$.hidden'),0),la.missing,
             {class} AS order_effective_class,
-            CASE WHEN u.sample_class IS NOT NULL OR json_extract(la.legacy_user,'$.overrides.sound_class') IS NOT NULL THEN 'manual' ELSE d.class_source END,
-            CASE WHEN {class}='loop' THEN coalesce({manual_bpm},d.stated_bpm,la.folder_bpm,d.detected_bpm,d.bpm) END AS order_effective_tempo,
+            CASE WHEN u.sample_class IS NOT NULL OR json_extract(la.legacy_user,'$.overrides.sound_class') IS NOT NULL THEN 'manual'
+                WHEN la.flp_loop AND d.class_source='default' THEN 'fl-studio-project' ELSE d.class_source END,
+            CASE WHEN {class}='loop' THEN coalesce({manual_bpm},d.stated_bpm,la.flp_bpm,
+                CASE WHEN la.flp_candidates IS NULL THEN coalesce(la.folder_bpm,d.detected_bpm,d.bpm) END) END AS order_effective_tempo,
             CASE WHEN {class}='loop' THEN CASE WHEN {manual_bpm} IS NOT NULL THEN 'manual'
-                WHEN d.stated_bpm IS NOT NULL THEN 'filename' WHEN la.folder_bpm IS NOT NULL THEN 'folder'
+                WHEN d.stated_bpm IS NOT NULL THEN 'filename'
+                WHEN la.flp_bpm IS NOT NULL THEN CASE WHEN la.flp_candidates IS NOT NULL THEN 'fl-studio-audio' ELSE 'fl-studio-project' END
+                WHEN la.flp_candidates IS NOT NULL THEN NULL WHEN la.folder_bpm IS NOT NULL THEN 'folder'
                 WHEN d.detected_bpm IS NOT NULL THEN 'audio-autocorrelation' ELSE d.bpm_source END END,
             d.bpm_confidence,coalesce(u.midi,json_extract(la.legacy_user,'$.overrides.note'),d.midi),
             d.cents,CASE WHEN u.midi IS NOT NULL OR json_extract(la.legacy_user,'$.overrides.note') IS NOT NULL
@@ -295,7 +303,7 @@ pub(crate) fn asset_select(fts: bool) -> String {
             CASE WHEN la.missing THEN 'missing' WHEN m.generation=a.generation AND m.decoder!='python-v4' THEN 'ready'
                  WHEN m.generation=a.generation AND m.decoder='python-v4' THEN 'legacy'
                  WHEN j.state IS NOT NULL THEN j.state WHEN m.generation IS NOT NULL THEN 'stale' ELSE 'pending' END,
-            la.legacy_user,a.generation,l.root,d.detected_bpm,d.detected_midi,d.analysis_rate
+            la.legacy_user,a.generation,l.root,d.detected_bpm,d.detected_midi,d.analysis_rate,la.flp_metadata
          {candidate}
          JOIN library_assets la ON la.asset_id=a.id AND la.library_id=(
             SELECT s.library_id FROM library_assets s JOIN libraries r ON r.id=s.library_id
@@ -316,6 +324,18 @@ pub(crate) fn asset_select(fts: bool) -> String {
 pub(crate) fn read_row(
     r: &rusqlite::Row<'_>,
 ) -> rusqlite::Result<(AssetRow, Option<String>, i64, PathBuf)> {
+    let fl_studio = r
+        .get::<_, Option<String>>(42)?
+        .map(|json| {
+            serde_json::from_str(&json).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    42,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })
+        })
+        .transpose()?;
     Ok((
         AssetRow {
             id: r.get(0)?,
@@ -358,6 +378,7 @@ pub(crate) fn read_row(
             detected_midi: r.get(40)?,
             analysis_rate: r.get(41)?,
             tags: Vec::new(),
+            fl_studio,
         },
         r.get(36)?,
         r.get(37)?,
@@ -609,16 +630,27 @@ fn query(
             .map(|word| word as &dyn rusqlite::ToSql),
     );
     let mut rows = stmt.query(rusqlite::params_from_iter(bind))?;
-    let include: Vec<Vec<_>> = options
+    let mut defined = db.prepare_cached("SELECT EXISTS(SELECT 1 FROM tags WHERE id=?1)")?;
+    let mut tag_filter = |text: &str| -> Result<_> {
+        let id = tags::canonical_id(text);
+        let exact = id == "<no tag>" || defined.query_row([&id], |r| r.get::<_, bool>(0))?;
+        Ok((id, (!exact).then(|| fold(text.trim()))))
+    };
+    let include = options
         .tag_groups
         .iter()
-        .map(|group| group.iter().map(|tag| tags::canonical_id(tag)).collect())
-        .collect();
-    let exclude: Vec<_> = options
+        .map(|group| {
+            group
+                .iter()
+                .map(|tag| tag_filter(tag))
+                .collect::<Result<Vec<_>>>()
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let exclude = options
         .reject_tags
         .iter()
-        .map(|tag| tags::canonical_id(tag))
-        .collect();
+        .map(|tag| tag_filter(tag))
+        .collect::<Result<Vec<_>>>()?;
     let mut result = Vec::new();
     let limit = options.limit.clamp(1, 10000);
     while result.len() < limit {
@@ -647,17 +679,23 @@ fn query(
             continue;
         }
         row.tags = tags::effective(db, row.id, row.library_id, legacy.as_deref(), false)?;
-        let has_tag = |id: &str| {
+        let has_tag = |(id, partial): &(String, Option<String>)| {
             if id == "<no tag>" {
                 row.tags.is_empty()
             } else {
-                row.tags.iter().any(|tag| tag.id == id)
+                row.tags.iter().any(|tag| {
+                    tag.id == *id
+                        || partial.as_ref().is_some_and(|text| {
+                            !text.is_empty()
+                                && (tag.id.contains(text) || fold(&tag.label).contains(text))
+                        })
+                })
             }
         };
         if include
             .iter()
-            .any(|group| !group.is_empty() && !group.iter().any(|tag| has_tag(tag)))
-            || exclude.iter().any(|tag| has_tag(tag))
+            .any(|group| !group.is_empty() && !group.iter().any(&has_tag))
+            || exclude.iter().any(has_tag)
         {
             continue;
         }

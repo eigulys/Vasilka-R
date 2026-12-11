@@ -1,6 +1,24 @@
 {
   "tags": [
     {
+      "id": "arp",
+      "label": "Arpeggio",
+      "group": "character",
+      "prompts": []
+    },
+    {
+      "id": "chord",
+      "label": "Chord",
+      "group": "character",
+      "prompts": []
+    },
+    {
+      "id": "melodic-phrase",
+      "label": "Melodic phrase",
+      "group": "character",
+      "prompts": []
+    },
+    {
       "id": "bongos-congas",
       "label": "Bongos & Congas",
       "group": "instrument",
@@ -295,6 +313,18 @@
       "prompts": []
     },
     {
+      "id": "medium-length",
+      "label": "Medium length",
+      "group": "character",
+      "prompts": []
+    },
+    {
+      "id": "silent",
+      "label": "Silent",
+      "group": "character",
+      "prompts": []
+    },
+    {
       "id": "drums",
       "label": "Drums",
       "group": "instrument",
@@ -411,12 +441,24 @@
   ],
   "patterns": [
     [
+      "arp",
+      "arpeggiated|arpegg?ios?|arp"
+    ],
+    [
+      "chord",
+      "chord(?: progression)?"
+    ],
+    [
+      "melodic-phrase",
+      "melodic phrase|melody|melodies|riff"
+    ],
+    [
       "kicks",
-      "kick(?: ?drum)?|bass ?drum"
+      "kick(?: ?drum)?|bass ?drum|bd"
     ],
     [
       "snares",
-      "snare(?: ?drum)?|rim ?shot|side ?stick|snr|sd(?=\\d)"
+      "snare(?: ?drum)?|rim ?shot|side ?stick|snr|sd"
     ],
     [
       "hats-shakers",
@@ -424,7 +466,7 @@
     ],
     [
       "claps",
-      "(?:hand ?)?clap"
+      "(?:hand ?)?clap|clp"
     ],
     [
       "crashes",

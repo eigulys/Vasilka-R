@@ -1,6 +1,5 @@
 #[cfg(windows)]
 mod process_capture;
-pub(crate) mod record;
 pub(crate) mod session;
 
 use std::{

@@ -349,6 +349,12 @@ fn custom_tags_and_synonyms_work_for_browse_and_random() {
             .iter()
             .any(|entry| { entry == &("violet".into(), "Violet".into(), "instrument".into()) })
     );
+    assert!(
+        !db.used_vocabulary()
+            .unwrap()
+            .iter()
+            .any(|entry| entry.0 == "violet")
+    );
     for (name, tags) in [
         ("impact.wav", ["violet", "focused"]),
         ("tick.wav", ["green", "focused"]),
@@ -359,6 +365,12 @@ fn custom_tags_and_synonyms_work_for_browse_and_random() {
             db.set_tag(row.id, tag, Some(true)).unwrap();
         }
     }
+    assert!(
+        db.used_vocabulary()
+            .unwrap()
+            .iter()
+            .any(|entry| { entry == &("violet".into(), "Violet".into(), "instrument".into()) })
+    );
     let mut query = Search {
         tag_groups: vec![
             vec!["violet".into(), "green".into()],
@@ -384,6 +396,19 @@ fn custom_tags_and_synonyms_work_for_browse_and_random() {
     assert!(db.random_asset(&query).unwrap().is_none());
     db.set_search_synonyms(None).unwrap();
     assert!(db.search_synonyms().unwrap()[0].contains(&"kick".into()));
+
+    for row in &rows {
+        db.set_tag(row.id, "violet", Some(false)).unwrap();
+    }
+    assert!(
+        !db.used_vocabulary()
+            .unwrap()
+            .iter()
+            .any(|entry| entry.0 == "violet")
+    );
+    db.set_library(rows[0].library_id, Some(false), None)
+        .unwrap();
+    assert!(db.used_vocabulary().unwrap().is_empty());
 }
 
 #[test]

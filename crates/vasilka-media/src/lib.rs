@@ -16,7 +16,7 @@ pub use effects::{
 };
 pub use ffmpeg::ffmpeg_program;
 pub use playback::PlaybackSource;
-pub use wave::{Cue, WaveMarkers, wave_markers};
+pub use wave::{Cue, WaveMarkers, wave_creation_year, wave_markers};
 
 use std::{fs::File, io, path::Path};
 
@@ -159,6 +159,12 @@ impl PcmSource {
 
 fn open_native(path: &Path) -> Result<NativeSource, Error> {
     match NativeSource::open(path) {
+        Err(error @ Error::DecodeError("wav: malformed fmt_ieee chunk")) => {
+            match wave::padded_float_payload(path)? {
+                Some(payload) => NativeSource::from_source(Box::new(payload), Some("wav")),
+                None => Err(error),
+            }
+        }
         Err(error) if can_fallback(&error) => match wave::vorbis_payload(path)? {
             Some(payload) => NativeSource::from_source(Box::new(payload), Some("ogg")),
             None => Err(error),

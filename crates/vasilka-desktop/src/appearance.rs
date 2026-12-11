@@ -20,54 +20,141 @@ impl Default for Appearance {
 }
 
 const SKINS: [&str; 3] = ["Modern Studio", "Tactile Hardware", "Compact Pro DAW"];
-const PALETTES: [(&str, u32, u32, u32, u32); 9] = [
-    ("Midnight teal", 0x15191e, 0x1d2229, 0x52d3b7, 0xe3eaf0),
-    ("Slate blue", 0x18202d, 0x222e40, 0x86b4ff, 0xe2edff),
-    ("Lavender dusk", 0x221b2c, 0x30263b, 0xc0a1f2, 0xf1e8fa),
-    ("Warm graphite", 0x24211d, 0x302c25, 0xeab17a, 0xf7ecda),
-    ("Forest console", 0x1a241e, 0x263328, 0x9ccc83, 0xe1eede),
-    ("Clay", 0xf4eade, 0xeae0d4, 0xa14627, 0x292119),
-    ("Daylight", 0xf2f5f8, 0xe3e9ee, 0x066c68, 0x17222a),
-    ("Clear lilac", 0xf1edf5, 0xe8e0ef, 0x6a489b, 0x241d2a),
-    ("Ice blue", 0xe8f0f3, 0xdae7ec, 0x185b80, 0x172731),
+struct Palette {
+    id: usize,
+    name: &'static str,
+    background: u32,
+    panel: u32,
+    accent: u32,
+    foreground: u32,
+    dark: bool,
+}
+
+// Keep the saved IDs used by earlier workspaces.
+const PALETTES: [Palette; 4] = [
+    Palette {
+        id: 3,
+        name: "Warm graphite",
+        background: 0x24211d,
+        panel: 0x302c25,
+        accent: 0xeab17a,
+        foreground: 0xf7ecda,
+        dark: true,
+    },
+    Palette {
+        id: 0,
+        name: "Midnight teal",
+        background: 0x17191c,
+        panel: 0x1d1f23,
+        accent: 0x7adac3,
+        foreground: 0xe6e8eb,
+        dark: true,
+    },
+    Palette {
+        id: 6,
+        name: "Daylight",
+        background: 0xf2f5f8,
+        panel: 0xe3e9ee,
+        accent: 0x066c68,
+        foreground: 0x17222a,
+        dark: false,
+    },
+    Palette {
+        id: 9,
+        name: "Just gray",
+        background: 0x202730,
+        panel: 0x38414c,
+        accent: 0x52d5e0,
+        foreground: 0xe9edf2,
+        dark: true,
+    },
 ];
+
+const BOLD: &str = "Liberation Sans Bold";
+
+pub fn install_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        BOLD.into(),
+        egui::FontData::from_static(include_bytes!("../assets/LiberationSans-Bold.ttf")).into(),
+    );
+    let mut family = fonts.families[&egui::FontFamily::Proportional].clone();
+    family.insert(0, BOLD.into());
+    fonts
+        .families
+        .insert(egui::FontFamily::Name(BOLD.into()), family);
+    ctx.set_fonts(fonts);
+}
+
+pub fn preferences_heading(text: &str) -> RichText {
+    RichText::new(text)
+        .family(egui::FontFamily::Name(BOLD.into()))
+        .strong()
+}
 
 fn rgb(value: u32) -> Color32 {
     Color32::from_rgb((value >> 16) as u8, (value >> 8) as u8, value as u8)
 }
 
 impl Appearance {
+    fn palette(&self) -> &Palette {
+        let id = match self.palette {
+            5 | 7 | 8 => 6,
+            id => id,
+        };
+        PALETTES
+            .iter()
+            .find(|palette| palette.id == id)
+            .unwrap_or(&PALETTES[1])
+    }
+
     pub fn apply(&self, ctx: &egui::Context) {
-        let (_, background, panel, accent, foreground) =
-            PALETTES[self.palette.min(PALETTES.len() - 1)];
-        let dark = self.palette < 5;
+        let Palette {
+            background,
+            panel,
+            accent,
+            foreground,
+            dark,
+            ..
+        } = *self.palette();
         let mut visuals = if dark {
             egui::Visuals::dark()
         } else {
             egui::Visuals::light()
         };
-        let shade = |mix: f32| {
-            eframe::egui::lerp(
-                egui::Rgba::from(rgb(background))..=egui::Rgba::from(rgb(accent)),
-                mix,
-            )
-            .into()
-        };
+        let surface = |amount: f32| rgb(panel).lerp_to_gamma(rgb(foreground), amount);
         visuals.panel_fill = rgb(background);
         visuals.window_fill = rgb(panel);
-        visuals.extreme_bg_color = shade(if dark { 0.027 } else { 0.045 });
-        visuals.faint_bg_color = shade(0.06);
+        visuals.extreme_bg_color = if dark {
+            rgb(background).gamma_multiply(0.80)
+        } else {
+            surface(0.015)
+        };
+        visuals.faint_bg_color = surface(0.035);
         visuals.override_text_color = Some(rgb(foreground));
-        visuals.selection.bg_fill = shade(if dark { 0.32 } else { 0.22 });
+        visuals.weak_text_color = Some(surface(if dark { 0.61 } else { 0.66 }));
+        visuals.hyperlink_color = rgb(accent);
+        visuals.selection.bg_fill = rgb(panel).lerp_to_gamma(rgb(accent), 0.18);
+        visuals.text_edit_bg_color = Some(surface(0.055));
         visuals.selection.stroke.color = rgb(foreground);
+        let divider = egui::Stroke::new(1.0_f32, surface(if dark { 0.14 } else { 0.20 }));
+        visuals.widgets.noninteractive.bg_stroke = divider;
+        visuals.window_stroke = divider;
         let radius = CornerRadius::same([6, 3, 2][self.skin.min(2)]);
-        visuals.widgets.inactive.corner_radius = radius;
-        visuals.widgets.hovered.corner_radius = radius;
-        visuals.widgets.active.corner_radius = radius;
-        visuals.widgets.inactive.weak_bg_fill = shade(if dark { 0.12 } else { 0.085 });
-        visuals.widgets.hovered.weak_bg_fill = shade(0.21);
-        visuals.widgets.active.weak_bg_fill = shade(0.32);
+        for (widgets, fill) in [
+            (&mut visuals.widgets.inactive, 0.07),
+            (&mut visuals.widgets.hovered, 0.14),
+            (&mut visuals.widgets.active, 0.20),
+            (&mut visuals.widgets.open, 0.14),
+        ] {
+            widgets.corner_radius = radius;
+            widgets.bg_fill = surface(fill);
+            widgets.weak_bg_fill = surface(fill);
+            widgets.bg_stroke = egui::Stroke::NONE;
+            widgets.expansion = 0.0;
+        }
         visuals.window_corner_radius = radius;
+        visuals.menu_corner_radius = radius;
         ctx.set_visuals(visuals);
         ctx.style_mut(|style| {
             style.spacing.item_spacing = egui::vec2(
@@ -103,9 +190,12 @@ impl Appearance {
                 });
             ui.label("Palette");
             egui::ComboBox::from_id_salt("palette")
-                .selected_text(PALETTES[self.palette.min(8)].0)
+                .selected_text(self.palette().name)
                 .show_ui(ui, |ui| {
-                    for (id, (name, _, _, accent, _)) in PALETTES.into_iter().enumerate() {
+                    for Palette {
+                        id, name, accent, ..
+                    } in PALETTES
+                    {
                         ui.selectable_value(
                             &mut self.palette,
                             id,

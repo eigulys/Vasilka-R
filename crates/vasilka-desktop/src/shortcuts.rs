@@ -151,7 +151,6 @@ fn bindings() -> &'static [Binding] {
             ("random", "Random", Space, true, true, false),
             ("loop", "Toggle loop", L, true, false, false),
             ("stop", "Stop", Escape, false, false, false),
-            ("record", "Record", R, true, false, false),
             ("punch", "Arm / save", R, true, true, false),
             ("libraries", "Libraries", L, true, true, false),
             ("projects", "Projects", C, true, true, false),
@@ -183,7 +182,7 @@ fn bindings() -> &'static [Binding] {
             ("paste", "Paste audio", V, true, false, false),
             ("delete", "Delete range", Delete, false, false, false),
             ("select", "Select entire sample", A, true, false, false),
-            ("save", "Save new version", S, true, false, false),
+            ("save", "Quick save", S, true, false, false),
         ];
         let mut bindings = Vec::new();
         for (scope, items) in [
@@ -300,37 +299,32 @@ impl Shortcuts {
         if let Some(conflict) = &state.conflict {
             ui.colored_label(egui::Color32::LIGHT_RED, conflict);
         }
-        egui::ScrollArea::vertical()
-            .id_salt("shortcuts")
-            .max_height(280.0)
+        egui::Grid::new("shortcut-rows")
+            .striped(true)
             .show(ui, |ui| {
-                egui::Grid::new("shortcut-rows")
-                    .striped(true)
-                    .show(ui, |ui| {
-                        for action in actions {
-                            ui.label(action.scope);
-                            ui.label(action.label);
-                            let label = if state.edit == Some(action.id) {
-                                "Press keys…".into()
-                            } else {
-                                self.chord(action)
-                                    .map_or_else(|| "Unassigned".into(), Chord::label)
-                            };
-                            if ui.button(label).clicked() {
-                                state.edit = Some(action.id);
-                                state.conflict = None;
-                            }
-                            if ui.small_button("Clear").clicked() {
-                                self.overrides.insert(action.id.into(), None);
-                                state.edit = None;
-                            }
-                            if ui.small_button("Default").clicked() {
-                                self.overrides.remove(action.id);
-                                state.edit = None;
-                            }
-                            ui.end_row();
-                        }
-                    });
+                for action in actions {
+                    ui.label(action.scope);
+                    ui.label(action.label);
+                    let label = if state.edit == Some(action.id) {
+                        "Press keys…".into()
+                    } else {
+                        self.chord(action)
+                            .map_or_else(|| "Unassigned".into(), Chord::label)
+                    };
+                    if ui.button(label).clicked() {
+                        state.edit = Some(action.id);
+                        state.conflict = None;
+                    }
+                    if ui.small_button("Clear").clicked() {
+                        self.overrides.insert(action.id.into(), None);
+                        state.edit = None;
+                    }
+                    if ui.small_button("Default").clicked() {
+                        self.overrides.remove(action.id);
+                        state.edit = None;
+                    }
+                    ui.end_row();
+                }
             });
         *self != before
     }

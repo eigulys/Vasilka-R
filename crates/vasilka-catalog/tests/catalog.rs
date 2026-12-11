@@ -51,6 +51,384 @@ fn tone(path: &Path, frequency: f64) {
     );
 }
 
+fn drop_flp_columns(connection: &Connection) {
+    connection
+        .execute_batch(
+            "ALTER TABLE library_assets DROP COLUMN flp_bpm;
+             ALTER TABLE library_assets DROP COLUMN flp_candidates;
+             ALTER TABLE library_assets DROP COLUMN flp_loop;
+             ALTER TABLE library_assets DROP COLUMN flp_metadata;",
+        )
+        .unwrap();
+}
+
+fn flp(path: &Path, events: &[u8]) {
+    let mut file = b"FLhd\x06\0\0\0\0\0\x01\0\x60\0FLdt".to_vec();
+    file.extend((events.len() as u32).to_le_bytes());
+    file.extend(events);
+    fs::write(path, file).unwrap();
+}
+
+fn modern_flp(path: &Path, bpm: u32, sample: Option<&str>) {
+    let mut events = vec![156];
+    events.extend((bpm * 1000).to_le_bytes());
+    events.extend(b"\xc7\x0721.2.0\0");
+    if let Some(sample) = sample {
+        let text: Vec<_> = sample
+            .encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        events.extend([196, u8::try_from(text.len()).unwrap()]);
+        events.extend(text);
+    }
+    flp(path, &events);
+}
+
+#[test]
+fn flp_metadata_follows_playlist_tracks_and_only_dates_related_samples() {
+    let temp = tempdir().unwrap();
+    let root = temp.path().join("library");
+    let project = root.join("session");
+    fs::create_dir_all(&project).unwrap();
+    let mut events = vec![156];
+    events.extend(106000_u32.to_le_bytes());
+    events.extend(b"\xc7\x0721.2.0\0");
+    let text = |events: &mut Vec<u8>, id, text: &str| {
+        let value: Vec<_> = text
+            .encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        events.extend([id, u8::try_from(value.len()).unwrap()]);
+        events.extend(value);
+    };
+    text(&mut events, 194, "Žiemos sesija");
+    events.extend([64, 3, 0]);
+    text(&mut events, 196, "take.wav");
+    events.extend([65, 12, 0, 224, 24]);
+    let mut note = [0; 24];
+    note[6] = 3;
+    events.extend(note);
+    let clip = |index: u16, track: u16| {
+        let mut item = [0; 60];
+        item[4..6].copy_from_slice(&20480_u16.to_le_bytes());
+        item[6..8].copy_from_slice(&index.to_le_bytes());
+        item[12..14].copy_from_slice(&(499_u16 - track).to_le_bytes());
+        item
+    };
+    events.extend([99, 1, 0, 233, 120]);
+    events.extend(clip(3, 0));
+    events.extend(clip(20480 + 12, 1));
+    events.extend([238, 4, 0, 0, 0, 0]);
+    text(&mut events, 239, "Gitara");
+    events.extend([238, 4, 1, 0, 0, 0]);
+    text(&mut events, 239, "Ritmas");
+    events.extend([99, 2, 0, 233, 60]);
+    events.extend(clip(3, 0));
+    events.extend([238, 4, 0, 0, 0, 0]);
+    text(&mut events, 239, "Antras miksas");
+    let project_file = project.join("fallback.flp");
+    flp(&project_file, &events);
+
+    let mut broadcast = b"bext".to_vec();
+    broadcast.extend(602_u32.to_le_bytes());
+    broadcast.resize(610, 0);
+    broadcast[328..338].copy_from_slice(b"2012-08-16");
+    for path in [project.join("take.wav"), root.join("ordinary.wav")] {
+        wav(&path, 8000, 16000, 1, |_, _| 1000, &broadcast);
+    }
+
+    let catalog = Catalog::new(temp.path().join("catalog.sqlite"));
+    catalog.index(&root, IndexOptions::default()).unwrap();
+    let rows = catalog.search(&Search::default()).unwrap();
+    let take = rows.iter().find(|row| row.filename == "take.wav").unwrap();
+    assert!(
+        take.tags
+            .iter()
+            .any(|tag| tag.id == "fls" && tag.label == "FLS")
+    );
+    let metadata = take.fl_studio.as_ref().unwrap();
+    assert_eq!(metadata.projects.len(), 1);
+    assert_eq!(metadata.projects[0].name, "Žiemos sesija");
+    assert_eq!(
+        metadata.projects[0].tracks,
+        ["Antras miksas", "Gitara", "Ritmas"]
+    );
+    assert_eq!(metadata.creation.unwrap().year, 2012);
+    assert_eq!(
+        metadata.creation.unwrap().source,
+        vasilka_catalog::CreationSource::AudioMetadata
+    );
+    assert!(
+        rows.iter()
+            .find(|row| row.filename == "ordinary.wav")
+            .unwrap()
+            .fl_studio
+            .is_none()
+    );
+
+    let connection = Connection::open(catalog.path()).unwrap();
+    connection
+        .execute_batch(
+            "DELETE FROM membership_tags WHERE tag_id='fls';
+         DELETE FROM tags WHERE id='fls';
+         PRAGMA user_version=10;",
+        )
+        .unwrap();
+    drop(connection);
+    catalog.initialize().unwrap();
+    assert_eq!(
+        catalog
+            .search(&Search {
+                tag_groups: vec![vec!["FLS".into()]],
+                ..Default::default()
+            })
+            .unwrap()
+            .iter()
+            .map(|row| row.filename.as_str())
+            .collect::<Vec<_>>(),
+        ["take.wav"]
+    );
+
+    fs::remove_file(project_file).unwrap();
+    let report = catalog.index(&root, IndexOptions::default()).unwrap();
+    assert_eq!(report.decoded, 0);
+    assert!(
+        catalog
+            .search(&Search::default())
+            .unwrap()
+            .iter()
+            .all(|row| row.fl_studio.is_none() && row.tags.iter().all(|tag| tag.id != "fls"))
+    );
+}
+
+#[test]
+fn flp_tempo_uses_project_context_and_refreshes_when_only_projects_change() {
+    let temp = tempdir().unwrap();
+    let root = temp.path().join("library");
+    fs::create_dir_all(root.join("4x")).unwrap();
+    flp(&root.join("4.flp"), &[93, 0, 0, 66, 106, 0]);
+    modern_flp(&root.join("4_2.FLP"), 106, None);
+    modern_flp(&root.join("Other.flp"), 92, Some("būgnų loop.wav"));
+    fs::write(root.join("broken.flp"), b"FLhd").unwrap();
+
+    let steady = |path: &str, seconds: f64| {
+        wav(
+            &root.join(path),
+            (16000.0 * seconds).round() as usize,
+            16000,
+            1,
+            |i, _| (10000.0 * (std::f64::consts::TAU * 220.0 * i as f64 / 16000.0).sin()) as i16,
+            &[],
+        );
+    };
+    steady("4x/guitar.wav", 480.0 / 106.0);
+    steady("4x/one-shot.wav", 480.0 / 106.0);
+    steady("būgnų loop.wav", 0.4);
+    steady("fallback loop.wav", 480.0 / 92.0);
+    steady("unresolved loop.wav", 0.4);
+    steady("4x/loop 123bpm.wav", 0.4);
+
+    let catalog = Catalog::new(temp.path().join("catalog.sqlite"));
+    let indexed = catalog.index(&root, IndexOptions::default()).unwrap();
+    assert_eq!(
+        (indexed.discovered, indexed.decoded, indexed.failed),
+        (6, 6, 0)
+    );
+    let row = |name| {
+        catalog
+            .search(&Search {
+                limit: 20,
+                ..Default::default()
+            })
+            .unwrap()
+            .into_iter()
+            .find(|row| row.filename == name)
+            .unwrap()
+    };
+    let guitar = row("guitar.wav");
+    assert_eq!(guitar.sample_class.as_deref(), Some("loop"));
+    assert_eq!(guitar.bpm, Some(106.0));
+    assert_eq!(guitar.bpm_source.as_deref(), Some("fl-studio-project"));
+    assert_eq!(row("one-shot.wav").bpm, None);
+    assert_eq!(row("būgnų loop.wav").bpm, Some(92.0));
+    let fallback = row("fallback loop.wav");
+    assert_eq!(fallback.bpm, Some(92.0));
+    assert_eq!(fallback.bpm_source.as_deref(), Some("fl-studio-audio"));
+    let unresolved = row("unresolved loop.wav");
+    assert_eq!(unresolved.bpm, None);
+    assert!(unresolved.fl_studio.is_some());
+    assert!(unresolved.tags.iter().any(|tag| tag.id == "fls"));
+    assert_eq!(row("loop 123bpm.wav").bpm, Some(123.0));
+
+    modern_flp(&root.join("Other.flp"), 96, Some("būgnų loop.wav"));
+    let refreshed = catalog.index(&root, IndexOptions::default()).unwrap();
+    assert_eq!((refreshed.decoded, refreshed.reused), (0, 6));
+    assert_eq!(row("būgnų loop.wav").bpm, Some(96.0));
+    fs::remove_file(root.join("Other.flp")).unwrap();
+    catalog
+        .index_file(&root.join("būgnų loop.wav"), IndexOptions::default())
+        .unwrap();
+    assert_eq!(row("būgnų loop.wav").bpm, Some(106.0));
+}
+
+#[test]
+fn edit_tags_keeps_unchanged_automatic_tags_and_preserves_multiword_tags() {
+    let temp = tempdir().unwrap();
+    let root = temp.path().join("library");
+    fs::create_dir(&root).unwrap();
+    tone(&root.join("kick.wav"), 120.0);
+    let catalog = Catalog::new(temp.path().join("catalog.sqlite"));
+    catalog.index(&root, IndexOptions::default()).unwrap();
+    let row = || catalog.search(&Search::default()).unwrap().remove(0);
+    let id = row().id;
+
+    catalog
+        .edit_tags(&[id], "Kicks, beat box; room sound", "Kicks")
+        .unwrap();
+    let tags = row().tags;
+    assert!(
+        tags.iter()
+            .any(|tag| tag.id == "kicks" && tag.state == "automatic")
+    );
+    for expected in ["beat box", "room sound"] {
+        assert!(
+            tags.iter()
+                .any(|tag| tag.id == expected && tag.state == "add")
+        );
+    }
+    assert!(
+        tags.iter()
+            .all(|tag| !["beat", "box", "room", "sound"].contains(&tag.id.as_str()))
+    );
+
+    catalog
+        .edit_tags(&[id], "room sound", "Kicks; beat box, room sound")
+        .unwrap();
+    let tags = row().tags;
+    assert!(
+        tags.iter()
+            .all(|tag| !["kicks", "beat box"].contains(&tag.id.as_str()))
+    );
+    assert!(tags.iter().any(|tag| tag.id == "room sound"));
+}
+
+#[test]
+fn older_catalog_gains_filename_tags_and_reclassifies_tonal_phrases() {
+    let temp = tempdir().unwrap();
+    let root = temp.path().join("library");
+    fs::create_dir(&root).unwrap();
+    tone(&root.join("BassArp.wav"), 220.0);
+    tone(&root.join("kick.wav"), 120.0);
+    wav(
+        &root.join("kaire 1.wav"),
+        16000 * 9,
+        16000,
+        1,
+        |i, _| (12000.0 * (std::f64::consts::TAU * 220.0 * i as f64 / 16000.0).sin()) as i16,
+        &[],
+    );
+    let db = temp.path().join("catalog.sqlite");
+    let catalog = Catalog::new(&db);
+    catalog.index(&root, IndexOptions::default()).unwrap();
+    let phrase = catalog
+        .search(&Search {
+            text: "kaire".into(),
+            ..Default::default()
+        })
+        .unwrap()
+        .remove(0);
+    assert_eq!(phrase.sample_class.as_deref(), Some("loop"));
+    let connection = Connection::open(&db).unwrap();
+    drop_flp_columns(&connection);
+    connection
+        .execute_batch(
+            "PRAGMA user_version=5; DROP TABLE filename_aliases;
+         DELETE FROM asset_tags WHERE tag_id='arp';
+         DELETE FROM tags WHERE id='arp';
+         UPDATE descriptors SET sample_class='one-shot',class_source='default'
+             WHERE asset_id IN (SELECT id FROM assets WHERE filename='kaire 1.wav');",
+        )
+        .unwrap();
+    catalog.initialize().unwrap();
+
+    let rows = catalog
+        .search(&Search {
+            tag_groups: vec![vec!["bas".into()], vec!["arpe".into()]],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].filename, "BassArp.wav");
+    assert!(
+        rows[0]
+            .tags
+            .iter()
+            .any(|tag| tag.id == "arp" && tag.provenance == "filename")
+    );
+
+    let rows = catalog
+        .search(&Search {
+            tag_groups: vec![vec!["kick".into()]],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].sample_class.as_deref(), Some("one-shot"));
+    let rows = catalog
+        .search(&Search {
+            reject_tags: vec!["kick".into()],
+            sample_class: Some("loop".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, phrase.id);
+}
+
+#[test]
+fn untagged_analysis_gains_content_tags_without_overriding_manual_rejection() {
+    let temp = tempdir().unwrap();
+    let root = temp.path().join("library");
+    fs::create_dir(&root).unwrap();
+    wav(&root.join("a.wav"), 16000, 16000, 1, |_, _| 0, &[]);
+    tone(&root.join("b.wav"), 220.0);
+    tone(&root.join("c.wav"), 220.0);
+    let db = temp.path().join("catalog.sqlite");
+    let catalog = Catalog::new(&db);
+    catalog.index(&root, IndexOptions::default()).unwrap();
+    let search = |text: &str| {
+        catalog
+            .search(&Search {
+                text: text.into(),
+                ..Default::default()
+            })
+            .unwrap()
+    };
+    assert_eq!(search("silent")[0].filename, "a.wav");
+
+    let rejected = search("c.wav")[0].id;
+    catalog.set_tag(rejected, "short", Some(false)).unwrap();
+    let connection = Connection::open(&db).unwrap();
+    drop_flp_columns(&connection);
+    connection.execute_batch(
+        "PRAGMA user_version=6; DROP TABLE filename_aliases;
+         DELETE FROM asset_tags WHERE state='automatic';
+         UPDATE media SET frames=rate WHERE asset_id IN (SELECT id FROM assets WHERE filename='b.wav');",
+    ).unwrap();
+    catalog.initialize().unwrap();
+
+    let silent = search("silent");
+    assert_eq!(silent.len(), 1);
+    assert_eq!(silent[0].filename, "a.wav");
+    assert_eq!(silent[0].tags[0].id, "silent");
+    let medium = search("medium length");
+    assert_eq!(medium.len(), 1);
+    assert_eq!(medium[0].filename, "b.wav");
+    assert!(search("c.wav")[0].tags.is_empty());
+}
+
 #[test]
 fn overlapping_refresh_keeps_identity_tags_and_exclusions() {
     let temp = tempdir().unwrap();
@@ -346,15 +724,21 @@ fn similar_filters_incomplete_and_never_writes_candidates() {
     let catalog = Catalog::new(temp.path().join("catalog.sqlite"));
     let indexed = catalog.index(&root, IndexOptions::default()).unwrap();
     assert_eq!((indexed.decoded, indexed.failed), (4, 1));
-    assert!(
-        catalog
-            .search(&Search {
-                text: "kick".into(),
-                ..Default::default()
-            })
-            .unwrap()[0]
+    let rows = catalog
+        .search(&Search {
+            text: "kick".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        rows.iter()
+            .find(|row| row.filename == "kick silence.wav")
+            .unwrap()
             .tags
-            .is_empty()
+            .iter()
+            .map(|tag| tag.id.as_str())
+            .collect::<Vec<_>>(),
+        ["silent"]
     );
     let before = catalog.diagnostics().unwrap().revisions;
     let options = SimilarOptions {
@@ -489,6 +873,25 @@ fn python_import_reads_committed_wal_and_preserves_membership_conflicts() {
         .unwrap();
     assert!(!inner[0].favorite);
     assert!(inner[0].tags.iter().any(|tag| tag.id == "snares"));
+    let active = || {
+        catalog
+            .used_vocabulary()
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.0)
+            .collect::<Vec<_>>()
+    };
+    for id in ["snares", "outer", "inner"] {
+        assert!(active().iter().any(|tag| tag == id));
+    }
+    catalog.set_library(3, Some(false), None).unwrap();
+    assert!(active().iter().any(|tag| tag == "outer"));
+    assert!(
+        !active()
+            .iter()
+            .any(|tag| matches!(tag.as_str(), "snares" | "inner"))
+    );
+    catalog.set_library(3, Some(true), None).unwrap();
     let original_color = |path: &Path| {
         catalog
             .folder_preferences()
@@ -548,4 +951,64 @@ fn python_import_reads_committed_wal_and_preserves_membership_conflicts() {
             .unwrap(),
         4
     );
+}
+
+#[test]
+fn filename_aliases_backfill_and_follow_future_scans_and_manual_rejections() {
+    let temp = tempdir().unwrap();
+    let root = temp.path().join("library");
+    fs::create_dir(&root).unwrap();
+    for file in [
+        "808-BD01.wav",
+        "SD Room.wav",
+        "CLP_07.wav",
+        "CY - Marker #100.wav",
+        "Bookmarker A.wav",
+        "big thump 02.wav",
+    ] {
+        tone(&root.join(file), 220.0);
+    }
+    let path = temp.path().join("catalog.sqlite");
+    let catalog = Catalog::new(&path);
+    catalog.index(&root, IndexOptions::default()).unwrap();
+    catalog.define_tag("marker", false).unwrap();
+    let filtered = |tag: &str| {
+        catalog
+            .search(&Search {
+                tag_groups: vec![vec![tag.into()]],
+                ..Default::default()
+            })
+            .unwrap()
+    };
+    assert_eq!(filtered("marker").len(), 1);
+    let id = filtered("marker")[0].id;
+    let connection = Connection::open(&path).unwrap();
+    drop_flp_columns(&connection);
+    connection.execute_batch(
+        "DROP TABLE filename_aliases; DELETE FROM asset_tags WHERE provenance='filename-rule'
+          OR (provenance='filename' AND tag_id IN ('kicks','snares','claps')); PRAGMA user_version=7;"
+    ).unwrap();
+    catalog.initialize().unwrap();
+    for (tag, filename) in [
+        ("kicks", "808-BD01.wav"),
+        ("snares", "SD Room.wav"),
+        ("claps", "CLP_07.wav"),
+        ("marker", "CY - Marker #100.wav"),
+    ] {
+        assert_eq!(filtered(tag)[0].filename, filename);
+    }
+    assert_eq!(
+        catalog.set_filename_aliases("kicks", "BIG thump").unwrap(),
+        1
+    );
+    assert_eq!(filtered("kicks").len(), 2);
+    catalog.set_tag(id, "marker", Some(false)).unwrap();
+    tone(&root.join("Marker09.wav"), 240.0);
+    catalog.index(&root, IndexOptions::default()).unwrap();
+    let rows = filtered("marker");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].filename, "Marker09.wav");
+    catalog.set_filename_aliases("kicks", "").unwrap();
+    assert_eq!(filtered("kicks").len(), 1);
+    assert_eq!(catalog.diagnostics().unwrap().foreign_key_errors, 0);
 }

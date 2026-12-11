@@ -7,9 +7,9 @@ mod catalog;
 mod editor;
 mod explore;
 mod icons;
+mod layout;
 mod native_drag;
 mod projects;
-mod recording;
 mod shortcuts;
 mod similar;
 mod timeline;
@@ -34,7 +34,7 @@ fn main() -> eframe::Result {
         eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
                 .with_icon(icons::window_icon())
-                .with_inner_size([1600.0, 960.0])
+                .with_inner_size([1360.0, 720.0])
                 .with_clamp_size_to_monitor_size(true)
                 .with_min_inner_size([960.0, 660.0])
                 .with_drag_and_drop(true),

@@ -176,6 +176,7 @@ impl Catalog {
         if changed == 0 {
             return Err(invalid("That tag is built into the vocabulary"));
         }
+        tags::add_default_alias(&tx, &id, label)?;
         bump(&tx, "browse")?;
         tx.commit()?;
         Ok(())

@@ -120,129 +120,130 @@ impl Projects {
             .map(|folder| ProjectChange::Export(id, Some(folder)))
     }
 
-    pub fn show(&mut self, ctx: &egui::Context) -> Response {
+    pub fn show(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) -> Response {
         let mut response = Response::default();
-        egui::SidePanel::left("projects")
-            .default_width(260.0)
-            .width_range(205.0..=380.0)
-            .show(ctx, |ui| {
-                ui.heading("Projects");
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("New…").clicked() {
-                        self.create();
+        crate::layout::header(ui, "Projects", |_| {});
+        ui.separator();
+        {
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("New…").clicked() {
+                    self.create();
+                }
+                if ui.button("Import…").clicked()
+                    && let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Vasilka project", &["json"])
+                        .pick_file()
+                {
+                    response.change = Some(ProjectChange::Import(path));
+                }
+                if ui
+                    .add_enabled(self.current.is_some(), egui::Button::new("Export…"))
+                    .clicked()
+                {
+                    response.change = self.export();
+                }
+            });
+            let old = self.current;
+            egui::ComboBox::from_id_salt("active-project")
+                .selected_text(
+                    self.records
+                        .iter()
+                        .find(|p| Some(p.id) == self.current)
+                        .map_or("Choose a project", |p| p.name.as_str()),
+                )
+                .show_ui(ui, |ui| {
+                    for project in &self.records {
+                        ui.selectable_value(&mut self.current, Some(project.id), &project.name);
                     }
-                    if ui.button("Import…").clicked()
-                        && let Some(path) = rfd::FileDialog::new()
-                            .add_filter("Vasilka project", &["json"])
-                            .pick_file()
-                    {
-                        response.change = Some(ProjectChange::Import(path));
+                });
+            if old != self.current {
+                self.item = None;
+            }
+            let (id, parent) = match self.destination() {
+                Some(destination) => destination,
+                None => {
+                    self.modal(ctx, &mut response);
+                    return response;
+                }
+            };
+            let project = self.records.iter().find(|p| p.id == id).unwrap();
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Add sample").clicked() {
+                    response.add_selected = true;
+                }
+                if ui.button("Folder…").clicked() {
+                    self.dialog = Some(Dialog::Item {
+                        project: id,
+                        item: None,
+                        parent,
+                        name: String::new(),
+                        color: String::new(),
+                    });
+                }
+                ui.menu_button("More", |ui| {
+                    if ui.button("Project options…").clicked() {
+                        self.dialog = Some(Dialog::Project {
+                            id: Some(id),
+                            name: project.name.clone(),
+                            target: project.target.clone(),
+                            auto: project.auto_export,
+                            options: project.options.clone(),
+                        });
+                        ui.close();
+                    }
+                    if ui.button("Add files…").clicked() {
+                        if let Some(paths) = rfd::FileDialog::new().pick_files() {
+                            response.change = Some(ProjectChange::AddFiles(id, parent, paths));
+                        }
+                        ui.close();
                     }
                     if ui
-                        .add_enabled(self.current.is_some(), egui::Button::new("Export…"))
+                        .add_enabled(
+                            self.clipboard.is_some(),
+                            egui::Button::new("Paste reference"),
+                        )
                         .clicked()
                     {
-                        response.change = self.export();
+                        let (source, item) = self.clipboard.unwrap();
+                        response.change = Some(ProjectChange::CopyItem(source, item, id, parent));
+                        ui.close();
                     }
-                });
-                let old = self.current;
-                egui::ComboBox::from_id_salt("active-project")
-                    .selected_text(
-                        self.records
-                            .iter()
-                            .find(|p| Some(p.id) == self.current)
-                            .map_or("Choose a project", |p| p.name.as_str()),
-                    )
-                    .show_ui(ui, |ui| {
-                        for project in &self.records {
-                            ui.selectable_value(&mut self.current, Some(project.id), &project.name);
+                    for (label, offset) in [("Move project up", -1), ("Move project down", 1)] {
+                        if ui.button(label).clicked() {
+                            response.change = Some(ProjectChange::Reorder(id, offset));
+                            ui.close();
                         }
-                    });
-                if old != self.current {
-                    self.item = None;
-                }
-                let Some((id, parent)) = self.destination() else {
-                    return;
-                };
-                let project = self.records.iter().find(|p| p.id == id).unwrap();
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("Add sample").clicked() {
-                        response.add_selected = true;
                     }
-                    if ui.button("Folder…").clicked() {
-                        self.dialog = Some(Dialog::Item {
-                            project: id,
-                            item: None,
-                            parent,
-                            name: String::new(),
-                            color: String::new(),
-                        });
+                    if ui.button("Delete project…").clicked() {
+                        self.dialog = Some(Dialog::Delete(id, project.name.clone()));
+                        ui.close();
                     }
-                    ui.menu_button("More", |ui| {
-                        if ui.button("Project options…").clicked() {
-                            self.dialog = Some(Dialog::Project {
-                                id: Some(id),
-                                name: project.name.clone(),
-                                target: project.target.clone(),
-                                auto: project.auto_export,
-                                options: project.options.clone(),
-                            });
-                            ui.close();
-                        }
-                        if ui.button("Add files…").clicked() {
-                            if let Some(paths) = rfd::FileDialog::new().pick_files() {
-                                response.change = Some(ProjectChange::AddFiles(id, parent, paths));
-                            }
-                            ui.close();
-                        }
-                        if ui
-                            .add_enabled(
-                                self.clipboard.is_some(),
-                                egui::Button::new("Paste reference"),
-                            )
-                            .clicked()
-                        {
-                            let (source, item) = self.clipboard.unwrap();
-                            response.change =
-                                Some(ProjectChange::CopyItem(source, item, id, parent));
-                            ui.close();
-                        }
-                        for (label, offset) in [("Move project up", -1), ("Move project down", 1)] {
-                            if ui.button(label).clicked() {
-                                response.change = Some(ProjectChange::Reorder(id, offset));
-                                ui.close();
-                            }
-                        }
-                        if ui.button("Delete project…").clicked() {
-                            self.dialog = Some(Dialog::Delete(id, project.name.clone()));
-                            ui.close();
-                        }
-                    });
-                });
-                ui.separator();
-                let root = ui.selectable_label(self.item.is_none(), "Project root");
-                if root.clicked() {
-                    self.item = None;
-                }
-                if let Some(item) = root.dnd_release_payload::<i64>() {
-                    response.change = Some(ProjectChange::Move(id, *item, None));
-                }
-                let mut tree = HashMap::<_, Vec<_>>::new();
-                for item in &project.items {
-                    tree.entry(item.parent_id).or_default().push(item);
-                }
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    let mut view = Tree {
-                        id,
-                        tree,
-                        selected: &mut self.item,
-                        dialog: &mut self.dialog,
-                        clipboard: &mut self.clipboard,
-                        response: &mut response,
-                    };
-                    view.rows(ui, None, 0, None);
                 });
             });
+            ui.separator();
+            let root = ui.selectable_label(self.item.is_none(), "Project root");
+            if root.clicked() {
+                self.item = None;
+            }
+            if let Some(item) = root.dnd_release_payload::<i64>() {
+                response.change = Some(ProjectChange::Move(id, *item, None));
+            }
+            let mut tree = HashMap::<_, Vec<_>>::new();
+            for item in &project.items {
+                tree.entry(item.parent_id).or_default().push(item);
+            }
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                let mut view = Tree {
+                    id,
+                    tree,
+                    selected: &mut self.item,
+                    dialog: &mut self.dialog,
+                    clipboard: &mut self.clipboard,
+                    response: &mut response,
+                };
+                view.rows(ui, None, 0, None);
+            });
+        }
         self.modal(ctx, &mut response);
         response
     }

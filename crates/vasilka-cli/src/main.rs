@@ -61,8 +61,6 @@ enum Command {
     Doctor,
     /// Exercise a persistent output session on the host device.
     TransportCheck(device::session::SessionArgs),
-    /// Record from the selected input into a new PCM16 WAV.
-    Record(device::record::RecordArgs),
     /// Play a file through a native output device and report callback diagnostics.
     Play {
         #[command(flatten)]
@@ -122,7 +120,6 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error + Send + Sync>> {
         Command::AudioCheck => device::audio_check().map_err(audio_error)?,
         Command::Doctor => doctor(&catalog())?,
         Command::TransportCheck(args) => device::session::run(args).map_err(audio_error)?,
-        Command::Record(args) => device::record::run(args).map_err(audio_error)?,
         Command::Play { audio, device } => device::play(&audio, device).map_err(audio_error)?,
     }
     Ok(())

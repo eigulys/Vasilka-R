@@ -195,6 +195,7 @@ fn finish(
         "UPDATE versions SET parent_path=?2 WHERE parent_path=?1",
         params![paths::encode(source), path],
     )?;
+    tags::refresh_filename_aliases(&tx, id, target)?;
     tags::project_search(&tx, id)?;
     tx.execute(
         "UPDATE file_operations SET state='ready' WHERE id=?1",

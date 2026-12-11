@@ -4,8 +4,6 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-cpal.workspace = true
-tempfile.workspace = true
 rtrb.workspace = true
 vasilka-core.workspace = true
 vasilka-media.workspace = true

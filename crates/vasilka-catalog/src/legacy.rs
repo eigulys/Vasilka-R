@@ -186,15 +186,19 @@ fn import(
             .ok_or_else(|| invalid("orphaned legacy sample"))?;
         import_sample(&tx, &sample, root, options, &mut report, &mut folders)?;
     }
+    scan::refresh_sample_metadata(&tx)?;
     import_extras(&tx, source, &roots, options, &mut report)?;
     for (id, root) in roots {
         scan::apply_exclusions(&tx, id, &root.path)?;
         refresh_folder_counts(&tx, id)?;
     }
+    tags::backfill_untagged(&tx)?;
     {
-        let mut stmt = tx.prepare("SELECT id FROM assets ORDER BY id")?;
-        for id in stmt.query_map([], |r| r.get(0))? {
-            tags::project_search(&tx, id?)?;
+        let mut stmt = tx.prepare("SELECT id,path FROM assets ORDER BY id")?;
+        for item in stmt.query_map([], |r| Ok((r.get(0)?, r.get::<_, Vec<u8>>(1)?)))? {
+            let (id, path) = item?;
+            tags::refresh_filename_aliases(&tx, id, &paths::decode(&path))?;
+            tags::project_search(&tx, id)?;
         }
     }
     if count(source, "SELECT count(*) FROM samples")? != report.memberships as i64

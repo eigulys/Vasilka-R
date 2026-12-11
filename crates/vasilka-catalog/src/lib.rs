@@ -6,6 +6,7 @@ mod atomic_file;
 mod browse;
 mod clap_model;
 mod file_actions;
+mod flp;
 mod legacy;
 mod organize;
 mod paths;
@@ -15,11 +16,13 @@ mod scan;
 mod search;
 mod similar;
 mod tags;
+mod tempo;
 mod versions;
 pub use versions::{Version, save_wav};
 
 pub use browse::{FolderRow, LibraryRow, MediaRow};
 pub use clap_model::{ClapModel, ClapOutput, ClapReport, SemanticProfile, onnx_runtime};
+pub use flp::{CreationSource, FlMetadata, FlProject, SampleCreation};
 pub use legacy::{ImportOptions, ImportReport};
 pub use organize::FolderPreference;
 pub use peaks::PeakTile;
@@ -47,6 +50,12 @@ const MIGRATIONS: &[&str] = &[
     include_str!("schema/003.sql"),
     include_str!("schema/004.sql"),
     include_str!("schema/005.sql"),
+    "", // Version 6 refreshes derived metadata using the current Rust rules.
+    "", // Version 7 fills missing tags using stored analysis.
+    include_str!("schema/008.sql"),
+    include_str!("schema/009.sql"),
+    include_str!("schema/010.sql"),
+    include_str!("schema/011.sql"),
 ];
 
 #[derive(Clone, Debug)]
@@ -137,8 +146,31 @@ impl Catalog {
         for (index, sql) in MIGRATIONS.iter().enumerate().skip(version) {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute_batch(sql)?;
-            if index + 1 == 5 {
-                legacy::upgrade_folder_colors(&tx)?;
+            match index + 1 {
+                5 => legacy::upgrade_folder_colors(&tx)?,
+                6 => {
+                    scan::refresh_sample_metadata(&tx)?;
+                    bump(&tx, "browse")?;
+                    bump(&tx, "features")?;
+                }
+                7 => {
+                    tags::backfill_untagged(&tx)?;
+                    bump(&tx, "browse")?;
+                }
+                8 => {
+                    tags::backfill_filename_tags(&tx)?;
+                    bump(&tx, "browse")?;
+                }
+                11 => {
+                    let mut query = tx.prepare(
+                        "SELECT DISTINCT asset_id FROM membership_tags WHERE tag_id='fls'",
+                    )?;
+                    for id in query.query_map([], |row| row.get::<_, i64>(0))? {
+                        tags::project_search(&tx, id?)?;
+                    }
+                    bump(&tx, "browse")?;
+                }
+                _ => {}
             }
             tx.pragma_update(None, "application_id", APPLICATION_ID)?;
             tx.pragma_update(None, "user_version", index + 1)?;

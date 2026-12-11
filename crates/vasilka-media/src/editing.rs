@@ -11,6 +11,17 @@ use serde::{Deserialize, Serialize};
 pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const MAX_SAMPLES: usize = 64 * 1024 * 1024;
 
+#[derive(Debug)]
+struct EditingLimit;
+
+impl std::fmt::Display for EditingLimit {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("Audio exceeds the 256 MiB editing limit. Select a smaller region.")
+    }
+}
+
+impl std::error::Error for EditingLimit {}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Encoding {
     Pcm16,
@@ -39,6 +50,20 @@ impl Clip {
         Self::decode(path, Some(range))
     }
 
+    /// Keep source coordinates unless the PCM limit requires loading just the selection.
+    pub fn load_for_edit(
+        path: &Path,
+        selection: Option<Range<u64>>,
+    ) -> Result<(Self, Option<Range<u64>>)> {
+        match (Self::load(path), selection) {
+            (Err(error), Some(range)) if error.is::<EditingLimit>() => {
+                let clip = Self::load_range(path, range.clone())?;
+                Ok((clip, Some(range)))
+            }
+            (result, _) => result.map(|clip| (clip, None)),
+        }
+    }
+
     fn decode(path: &Path, range: Option<Range<u64>>) -> Result<Self> {
         let mut source = PcmSource::open(path)?;
         let info = source.info();
@@ -49,10 +74,7 @@ impl Clip {
             .or(info.frames)
             .is_some_and(|frames| frames > limit)
         {
-            return Err(io::Error::other(
-                "Audio exceeds the 256 MiB editing limit. Select a smaller region.",
-            )
-            .into());
+            return Err(EditingLimit.into());
         }
         if let Some(range) = &range {
             if info.frames.is_some_and(|frames| range.end > frames) {
@@ -69,10 +91,7 @@ impl Clip {
                 break;
             }
             if read * channels > MAX_SAMPLES - data.len() {
-                return Err(io::Error::other(
-                    "Audio exceeds the 256 MiB editing limit. Select a smaller region.",
-                )
-                .into());
+                return Err(EditingLimit.into());
             }
             data.extend_from_slice(&block[..read * channels]);
             if let Some(remaining) = &mut remaining {

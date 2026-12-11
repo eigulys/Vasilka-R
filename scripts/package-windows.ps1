@@ -19,7 +19,7 @@ $null = New-Item -ItemType Directory -Path $package
 foreach ($file in @('vasilka.exe', 'vasilka-desktop.exe', 'sample-atlas.exe')) {
     Copy-Item -LiteralPath (Join-Path $buildPath $file) -Destination $package
 }
-Copy-Item -LiteralPath 'README.md' -Destination $package
+Copy-Item -LiteralPath 'README.md', 'crates/vasilka-desktop/assets/OFL-LiberationSans.txt' -Destination $package
 Set-Content -LiteralPath (Join-Path $package 'portable.ini') -Value '[Vasilka]' -Encoding Ascii
 if ($FfmpegDirectory -or $OnnxRuntime) {
     $runtime = Join-Path $package 'runtime'

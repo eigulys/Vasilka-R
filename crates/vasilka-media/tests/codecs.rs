@@ -3,6 +3,33 @@ use std::{fs, path::Path};
 use vasilka_media::PcmSource;
 
 #[test]
+fn padded_ieee_float_wav_decodes_and_seeks_without_modifying_the_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("padded-float.wav");
+    let samples = [-0.5_f32, 0.125, 0.75, -0.25];
+    let mut wav = b"RIFF".to_vec();
+    wav.extend(56_u32.to_le_bytes());
+    wav.extend(b"WAVEfmt ");
+    wav.extend(20_u32.to_le_bytes());
+    wav.extend(b"\x03\0\x01\0");
+    wav.extend(44100_u32.to_le_bytes());
+    wav.extend(176400_u32.to_le_bytes());
+    wav.extend(b"\x04\0\x20\0\0\0\0\0data");
+    wav.extend(16_u32.to_le_bytes());
+    wav.extend(samples.into_iter().flat_map(f32::to_le_bytes));
+    fs::write(&path, &wav).unwrap();
+    let mut source = PcmSource::open_native(&path).unwrap();
+    assert_eq!(source.info().frames, Some(4));
+    let mut decoded = [0.0; 4];
+    assert_eq!(source.read_interleaved(&mut decoded).unwrap(), 4);
+    assert_eq!(decoded, samples);
+    source.seek_stereo(2).unwrap();
+    assert_eq!(source.read_interleaved(&mut decoded[..2]).unwrap(), 2);
+    assert_eq!(decoded[..2], samples[2..]);
+    assert_eq!(fs::read(path).unwrap(), wav);
+}
+
+#[test]
 #[ignore = "requires locally generated FFmpeg codec fixtures"]
 fn codec_matrix_decodes_and_seeks_to_linear_pcm() {
     let variable = std::env::var_os("VASILKA_CODEC_FIXTURES").expect("VASILKA_CODEC_FIXTURES");

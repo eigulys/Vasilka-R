@@ -32,7 +32,6 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 #[serde(default)]
 pub struct Settings {
     pub output: Option<String>,
-    pub input: Option<String>,
     pub rate: u32,
     pub buffer_ms: u32,
     pub auto_buffer: bool,
@@ -44,7 +43,6 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             output: None,
-            input: None,
             rate: 48000,
             buffer_ms: 80,
             auto_buffer: true,
@@ -57,7 +55,6 @@ impl Default for Settings {
 #[derive(Default)]
 pub struct Devices {
     pub output: Vec<(String, String)>,
-    pub input: Vec<(String, String)>,
 }
 
 pub enum Command {
@@ -553,11 +550,6 @@ fn devices() -> Devices {
     Devices {
         output: collect(
             host.output_devices()
-                .map(|devices| devices.collect())
-                .unwrap_or_default(),
-        ),
-        input: collect(
-            host.input_devices()
                 .map(|devices| devices.collect())
                 .unwrap_or_default(),
         ),

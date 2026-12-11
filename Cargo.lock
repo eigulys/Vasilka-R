@@ -3698,6 +3698,7 @@ dependencies = [
  "clap",
  "cpal",
  "eframe",
+ "find-msvc-tools",
  "rfd",
  "rtrb",
  "serde",
@@ -3717,9 +3718,7 @@ name = "vasilka-engine"
 version = "0.1.0"
 dependencies = [
  "audio_thread_priority",
- "cpal",
  "rtrb",
- "tempfile",
  "vasilka-core",
  "vasilka-media",
 ]

@@ -19,15 +19,19 @@ target/release/vasilka-desktop.exe --catalog target/darbalaukio.sqlite
 
 „Replace manual tags“ pakeičia pažymėtų semplų rankines žymas. „Reset manual assignments“ atstato automatinį BPM, MIDI natą, klasę bei anksčiau atmestas automatines žymas. „Favorites“ dvigubas paspaudimas paleidžia perklausą. Parinktis „Reveal in library on click“ leidžia vienu paspaudimu atverti semplą jo bibliotekoje. „Libraries → More → Use inherited colors for older subfolders“ įjungia paveldėjimą anksčiau nuspalvintiems poaplankiams.
 
-„Edit → Edit sample“ atveria dešinįjį redagavimo skydelį. Bangos forma dalijasi šaltinio laiko ašimi su atranka, tempo tinkleliu, WAV žymėmis ir playhead. „Clear playback start“ išvalo uždėtą pradžios žymeklį bei atranką. Kitą kartą perklausa prasideda nuo pradžios. „Shift+Space“ palieka nuolatinę „Loop“ nuostatą ir įjungia ciklą šiai perklausai. „Play“ rodo ∞, kol perklausa cikliška. „Preview render“ groja laikiną B variantą, o „Apply preview“ sukuria vieną atšaukimo žingsnį. Garsumo, panoramos ir stereo pločio apvalkalai girdimi darbo perklausoje bei įrašomi į eksportą. „Save new version“ rašo naują numeruotą WAV, jį indeksuoja ir susieja su pirmine versija. „Save As“ įrašo darbinį semplą į naują kelią. „Prepare edited WAV“ paruošia visą renderį arba pažymėtą jo atkarpą vilkimui. Jei šaltinis viršija vieno darbinio buferio 256 MiB PCM ribą, pažymėk trumpesnę atkarpą ir rinkis „Edit selected range“. „File → Batch tools“ atlieka kirpimą ir normalizavimą atskirais WAV failais ir palieka JSON ataskaitą.
+„Tags → New tag“ iškart priskiria naują žymą semplams, kurių failo varde yra jos pavadinimas. Pažymėk žymą ir spausk redagavimo piktogramą „Filename aliases“. Įrašyk trumpinius arba frazes, atskirtus kableliais, pavyzdžiui, `big thump, low punch` prie „Kicks“. Pakeitimai iškart taikomi esamam katalogui ir naujiems failams. `BD`, `SD` ir `CLP` jau priklauso „Kicks“, „Snares“ ir „Claps“. Semplo kontekstinio meniu „Edit tags“ leidžia pridėti ir pašalinti žymas. Skyrikliai yra kablelis ir kabliataškis. Tarpai lieka žymos dalimi, pavyzdžiui, `beat box`. FL Studio projektų aplankų semplai automatiškai gauna „FLS“ žymą. Jų kontekstinio meniu „Show FL project info“ atveria projekto duomenis.
 
-Po netikėto uždarymo „File → Recover working draft“ atkuria paskutinę įrašytą darbinę kopiją, atranką ir renderinimo parametrus. Juodraščio kontrolinis taškas laikomas šalia katalogo. Atmetus pakeitimus arba išsaugojus naują versiją, programa pašalina juodraščio kontrolinį tašką.
+FX įrankiai atveriami dešinėje nuo „Sample View“. „Preview“ perklauso apdorotą semplą ir „Sample View“ parodo jo bangą arba spektrogramą. Vaizdas lieka iki „Stop preview“ arba iki kito pakeitimo. „Quick save“ (`Ctrl+S`) išsaugo ir indeksuoja numeruotą WAV, o „Save As…“ leidžia pasirinkti kelią. „Drag sample“ paruošia visą apdorotą WAV vilkimo metu ir panaudoja peržiūros renderį, jei nustatymai sutampa. Laikant `Alt`, galima vilkti pažymėtą apdoroto garso atkarpą. „Reset all edits“ FX juostos gale grąžina aktyvaus šaltinio garsą ir išvalo neišsaugotus pakeitimus. Jei šaltinis viršija vieno darbinio buferio 256 MiB PCM ribą, pažymėk trumpesnę atkarpą ir rinkis „Edit selected range“.
 
-„View“ leidžia atskirai rodyti ar slėpti „Sample View“ ir „Sample List“. „Preferences → Taskbar settings“ valdo atkūrimo, įrašymo, lygio, bangos formos, tinklelio, semplo savybių ir eksporto juostas. „Waveform“, „Spectrum“ ir „Dual“ naudoja tą pačią semplo laiko ašį.
+„Noise reduction“ skiltyje pažymėk triukšmo atkarpą bangos formoje ir dešiniuoju pelės mygtuku rinkis „Use selection as noise profile“. „Loop & fades“ persidengimą pritaiko pakeitus „Overlap“. Sandūros grafike pelės ratukas keičia mastelį. „Envelopes“ skiltyje rombas keičia kreivės išlinkį. „Ghost envelopes“ kartu rodo kitas nubrėžtas kreives. Efekto „Free envelope · Dry/Wet“ priskiria jam „Free“ kreivę. Apačia reiškia sausą signalą, viršus reiškia visą efekto signalą.
+
+„Clear playback start“ išvalo bangos pradžios žymeklį bei atranką. „Shift+Space“ įjungia ciklą einamajai perklausai. „Play“ rodo ∞, kol perklausa cikliška. Įjungus „Playback → Chromatic keyboard“, Z–M ir Q–U klavišų eilėmis galima groti semplą arba jo atranką. Z groja originaliu tonu, Q pakelia viena oktava. Atleidus klavišą garsas sustabdomas. „File → Batch tools“ atlieka kirpimą ir normalizavimą atskirais WAV failais ir palieka JSON ataskaitą. „Trim silence“ išsaugo pažymėto ciklo garsą ir perkelia ciklo bei cue žymas pagal nukirptos pradžios ilgį.
+
+Po netikėto uždarymo „File → Recover working draft“ atkuria paskutinę įrašytą darbinę kopiją, atranką ir renderinimo parametrus. Juodraščio kontrolinis taškas laikomas šalia katalogo. Išsaugojus arba atstačius pakeitimus, programa pašalina juodraščio kontrolinį tašką. Uždarant programą, pakeitimus galima vėliau atkurti per „Recover working draft“.
+
+„View“ leidžia atskirai rodyti ar slėpti „Sample View“ ir „Sample List“. „Preferences → Taskbar settings“ valdo atkūrimo, lygio, bangos formos, tinklelio, semplo savybių ir eksporto juostas. „Waveform“, „Spectrum“ ir „Dual“ naudoja tą pačią semplo laiko ašį.
 
 „Projects“ saugo virtualią aplankų hierarchiją ir semplų nuorodas. „Import“ skaito Python ir Rust `project.json` v1/v2. „Export“ sukuria perkeliamą failų rinkinį. „Project options“ valdo Grid, diskretizavimo dažnį, kanalus, formatą ir lygio apdorojimą. Aplankų parinktys gali paveldėti arba pakeisti atskirus nustatymus.
-
-„Record“ paruošia įvestį. Paspaudus „Record take“ arba Space laukiama slenksčio arba iškart pradedama įrašyti, jei įjungtas „Start immediately“. Pauzė ir tęsimas įrašo naują „Take“ žymę. „Stop and save“ įrašo PCM16 WAV katalogo `recordings/` aplanke. „Preferences“ valdo įrenginius, temą, spartųjį valdymą ir vietinį CLAP.
 
 Darbalaukis ir CLI gali naudoti tą patį vietiniame diske laikomą Rust katalogą. Praleidus `--catalog`, naudojamas `VASILKA_RUST_HOME` arba `.local/catalog-rust.sqlite`. `sample-atlas` paleidžia tą patį CLI. `search` grąžina JSON, o `--text` įjungia teksto eilutes. `search --similar FAILAS` rikiuoja rezultatus pagal panašumą.
 
@@ -131,12 +135,9 @@ WASAPI fiksuoja pasirinktos išvesties Windows garso miksą. Vasilka matavimo PC
 cargo run --release --locked -- transport-check "User/Sample/bassline 2.wav" --seconds 15 --mute
 cargo run --release --locked -- transport-check "User/Sample/bassline 2.wav" --seconds 1 --switches 1000 --mute
 cargo run --release --locked -- transport-check "User/Sample/bassline 2.wav" --seconds 1 --reopen --mute
-cargo run --release --locked -- record "target/capture-check.wav" --seconds 1 --immediate
 ```
 
 Sesija naudoja du iš anksto skirtus PCM lizdus, dekodavimo giją ir trumpų PCM intervalų talpyklą. `transport-check` persuka pasirinktą intervalą tame pačiame įrenginio sraute. `--alternate` leidžia bandymo viduryje pereiti į kitą failą, o su `--switches` kaitalioja failus ir pradžios kadrus. `--loopback` lygina pasikartojančius WASAPI grįžtamojo signalo ciklus. `--loopback-buffer-frames` nustato matavimo įvesties buferį. `--load` įjungia foninį failo skaitymą ir CPU apkrovą.
-
-`record` įrašo PCM16 WAV į naują failą. Be `--immediate` įrašymas prasideda pasiekus slenkstį. Laikinas `.partial.wav` saugo jau įrašytą signalą ir išlieka nutrūkus sesijai. Perklausos ir įrašymo garso gijos apdoroja tik joms perduotus blokus.
 
 ## Pirmojo etapo matavimai
 

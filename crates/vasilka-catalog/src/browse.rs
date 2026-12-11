@@ -26,6 +26,7 @@ pub struct FolderRow {
     pub display_path: String,
     pub depth: i64,
     pub asset_count: i64,
+    pub has_children: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -107,8 +108,13 @@ impl Catalog {
 
     pub fn folders(&self, library: i64, parent: Option<i64>) -> Result<Vec<FolderRow>> {
         let db = self.reader()?;
-        let mut stmt=db.prepare("SELECT id,parent_id,relative_path,display_path,depth,asset_count FROM folders
-            WHERE library_id=?1 AND parent_id IS ?2 AND asset_count>0 ORDER BY position,display_path,id")?;
+        let mut stmt = db.prepare(
+            "SELECT f.id,f.parent_id,f.relative_path,f.display_path,f.depth,f.asset_count,
+                EXISTS(SELECT 1 FROM folders child WHERE child.library_id=f.library_id
+                    AND child.parent_id=f.id AND child.asset_count>0)
+             FROM folders f WHERE f.library_id=?1 AND f.parent_id IS ?2 AND f.asset_count>0
+             ORDER BY f.position,f.display_path,f.id",
+        )?;
         Ok(stmt
             .query_map(params![library, parent], |r| {
                 Ok(FolderRow {
@@ -118,6 +124,7 @@ impl Catalog {
                     display_path: r.get(3)?,
                     depth: r.get(4)?,
                     asset_count: r.get(5)?,
+                    has_children: r.get(6)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?)

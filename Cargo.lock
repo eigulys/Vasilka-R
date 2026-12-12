@@ -3649,7 +3649,7 @@ checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 
 [[package]]
 name = "vasilka-catalog"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "crc",
  "ort",
@@ -3669,7 +3669,7 @@ dependencies = [
 
 [[package]]
 name = "vasilka-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "audio_thread_priority",
  "clap",
@@ -3688,11 +3688,11 @@ dependencies = [
 
 [[package]]
 name = "vasilka-core"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "vasilka-desktop"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arboard",
  "clap",
@@ -3715,7 +3715,7 @@ dependencies = [
 
 [[package]]
 name = "vasilka-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "audio_thread_priority",
  "rtrb",
@@ -3725,7 +3725,7 @@ dependencies = [
 
 [[package]]
 name = "vasilka-media"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "audioadapter-buffers",
  "encoding_rs",

@@ -16,7 +16,7 @@ pub use effects::{
 };
 pub use ffmpeg::ffmpeg_program;
 pub use playback::PlaybackSource;
-pub use wave::{Cue, WaveMarkers, wave_creation_year, wave_markers};
+pub use wave::{Cue, WaveMarkers, wave_creation_year, wave_has_no_audio, wave_markers};
 
 use std::{fs::File, io, path::Path};
 
@@ -69,6 +69,15 @@ impl PcmSource {
         Ok(Self {
             path: path.into(),
             backend,
+        })
+    }
+
+    /// Checks the current file by decoding its first playable frame.
+    pub fn can_start_playback(path: &Path) -> bool {
+        Self::open(path).is_ok_and(|mut source| {
+            source
+                .read_stereo(&mut [[0.0; 2]])
+                .is_ok_and(|frames| frames != 0)
         })
     }
 

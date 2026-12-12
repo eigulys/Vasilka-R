@@ -31,10 +31,15 @@ enum Command {
     Similar(catalog::Similar),
     /// Validate and run a local unfused CLAP ONNX model.
     ClapCheck(catalog::ClapCheck),
+    /// Repair the pinned CLAP model in this Windows package (requires internet for missing files).
+    #[cfg(windows)]
+    ClapRepair,
     /// Resume optional local semantic classification for indexed assets.
     Classify(catalog::Classify),
     /// Check the catalog schema, integrity, coverage and resumable jobs.
     CatalogCheck,
+    /// Update FL Studio metadata for indexed samples without decoding audio.
+    RefreshFlProjects,
     /// Import a read-only Python v4 catalog into an empty Rust catalog.
     ImportPython(catalog::ImportPython),
     /// Return a tile of signed waveform extrema.
@@ -106,7 +111,21 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error + Send + Sync>> {
         Command::Search(args) => catalog::search(&catalog(), args)?,
         Command::Similar(args) => catalog::similar(&catalog(), args)?,
         Command::ClapCheck(args) => catalog::clap_check(&catalog(), args)?,
+        #[cfg(windows)]
+        Command::ClapRepair => {
+            use vasilka_catalog::bundle;
+            let root=bundle::root()?;
+            bundle::repair(&root,&|file,n,total|{eprintln!("{file} · {n}/{total}");true},
+                |stage|catalog().open_clap(stage,Some(&root.join("runtime/onnxruntime.dll")),2).map(drop))?;
+            println!("Bundled CLAP verified");
+        }
         Command::Classify(args) => catalog::classify(&catalog(), args)?,
+        Command::RefreshFlProjects => {
+            let db = catalog();
+            db.initialize()?;
+            let count = db.refresh_fl_projects(true, &|| false, &|_,_,_| {})?;
+            println!("{count} FL Studio samples updated");
+        }
         Command::CatalogCheck => catalog::check(&catalog())?,
         Command::ImportPython(args) => catalog::import(&catalog(), args)?,
         Command::Peaks(args) => catalog::peaks(&catalog(), args)?,
@@ -218,6 +237,7 @@ fn doctor(catalog: &vasilka_catalog::Catalog) -> vasilka_catalog::Result<()> {
         "catalog":catalog.path(),"catalog_exists":catalog.path().is_file(),
         "native_codecs":["WAV","AIFF","FLAC","MP3","MP2","AAC","Vorbis","ALAC","ADPCM","CAF","Matroska"],
         "ffmpeg":binary("VASILKA_FFMPEG","ffmpeg"),"ffprobe":binary("VASILKA_FFPROBE","ffprobe"),
+        "clap_model":vasilka_catalog::bundle::root()?.join(vasilka_catalog::bundle::FOLDER),
         "onnx_runtime":vasilka_catalog::onnx_runtime().filter(|path|path.is_file()),
         "audio_host":cpal::default_host().id().name(),
     });

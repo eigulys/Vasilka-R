@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeMap,
-    fs::{self, File},
-    io::{Read, Write},
+    fs,
+    io::Write,
     path::{Path, PathBuf},
 };
 
@@ -135,33 +135,21 @@ impl ClapModel {
             .map(PathBuf::from)
             .or_else(onnx_runtime)
             .ok_or_else(|| invalid("set ORT_DYLIB_PATH or provide --runtime to use CLAP"))?;
-        ort::init_from(runtime)?.with_name("Vasilka CLAP").commit();
-        let files = [
-            "onnx/audio_model.onnx",
-            "onnx/text_model.onnx",
-            "config.json",
-            "preprocessor_config.json",
-            "tokenizer.json",
-            "tokenizer_config.json",
-        ];
-        let mut digest = Sha256::new();
-        for name in files {
-            let path = folder.join(name);
-            let mut file = File::open(&path)
-                .map_err(|error| invalid(format!("{}: {error}", path.display())))?;
-            digest.update(name.as_bytes());
-            digest.update(file.metadata()?.len().to_le_bytes());
-            let mut buffer = [0; 65536];
-            loop {
-                let count = file.read(&mut buffer)?;
-                if count == 0 {
-                    break;
-                }
-                digest.update(&buffer[..count]);
-            }
+        // ort loads one native library per process. Never report a different library as active.
+        static LOADED: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        crate::bundle::check_runtime(&runtime)?;
+        let actual = runtime.canonicalize()?;
+        if LOADED.get().is_some_and(|p| *p != actual) {
+            return Err(invalid("Restart Vasilka to use a different ONNX Runtime"));
         }
+        let pinned = folder == crate::bundle::root()?.join(crate::bundle::FOLDER);
+        let fingerprint = crate::bundle::fingerprint(folder, pinned)?;
+        ort::init_from(runtime)?
+            .with_name("Vasilka CLAP")
+            .with_telemetry(false)
+            .commit();
+        let _ = LOADED.set(actual);
         let version = ort::info();
-        let fingerprint = format!("{:x}", digest.finalize());
         let identity = format!(
             "clap-onnx-sha256:{fingerprint}:{PREPROCESSOR}:ort-{version}{}",
             profile.suffix()
@@ -194,7 +182,7 @@ impl ClapModel {
             return Err(invalid("unsupported CLAP feature extractor configuration"));
         }
         let threads = threads.clamp(1, 4);
-        let audio = session(&folder.join(files[0]), threads)?;
+        let audio = session(&folder.join("onnx/audio_model.onnx"), threads)?;
         let valid_audio = audio
             .inputs()
             .iter()
@@ -219,7 +207,7 @@ impl ClapModel {
         }) {
             stored
         } else {
-            let mut text = session(&folder.join(files[1]), threads)?;
+            let mut text = session(&folder.join("onnx/text_model.onnx"), threads)?;
             if !text
                 .inputs()
                 .iter()
@@ -716,7 +704,8 @@ impl Catalog {
                     "SELECT a.id,a.generation,a.path,a.size,a.mtime_ns,a.file_identity,d.rms,j.state
                      FROM assets a JOIN descriptors d ON d.asset_id=a.id AND d.generation=a.generation
                      LEFT JOIN jobs j ON j.asset_id=a.id AND j.generation=a.generation AND j.stage='semantic' AND j.signature=?3
-                     WHERE a.id>?1 AND NOT a.missing AND EXISTS(
+                     WHERE a.id>?1 AND NOT a.missing
+                       AND NOT EXISTS(SELECT 1 FROM empty_wave_assets e WHERE e.asset_id=a.id) AND EXISTS(
                          SELECT 1 FROM library_assets la JOIN libraries l ON l.id=la.library_id
                          WHERE la.asset_id=a.id AND l.enabled AND NOT la.missing AND NOT la.excluded AND (?2 IS NULL OR la.library_id=?2)
                      ) ORDER BY a.id LIMIT 1",

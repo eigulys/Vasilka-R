@@ -61,6 +61,14 @@ impl Filters {
         self.tag_tiles = Default::default();
     }
 
+    pub(crate) fn remove_tag_filter(&mut self, id: &str) {
+        for group in &mut self.tag_tiles {
+            group.retain(|tag| tag != id);
+        }
+        remove_tag(&mut self.tags, id, ';');
+        remove_tag(&mut self.rejected, id, ',');
+    }
+
     pub(crate) fn toggle_tag_tile(&mut self, group: usize, id: &str, exclude: bool) {
         let active = if exclude {
             self.tag_excluded(id)
@@ -70,11 +78,7 @@ impl Filters {
         if self.single_type {
             self.clear_tags();
         } else {
-            for group in &mut self.tag_tiles {
-                group.retain(|tag| tag != id);
-            }
-            remove_tag(&mut self.tags, id, ';');
-            remove_tag(&mut self.rejected, id, ',');
+            self.remove_tag_filter(id);
         }
         if !active {
             if exclude {
@@ -234,8 +238,11 @@ pub struct Workspace {
     pub expanded: Vec<(i64, i64)>,
     pub side_width: f32,
     pub navigation_expanded: bool,
+    pub edit_rail_expanded: bool,
+    pub recognition_disabled: bool,
     pub recognition_model: Option<PathBuf>,
     pub recognition_robust: bool,
+    pub analysis_workers: usize,
     pub onnx_runtime: Option<PathBuf>,
     pub similar_weights: [f64; 5],
     pub similar_remembered: [f64; 5],
@@ -282,8 +289,11 @@ impl Default for Workspace {
             expanded: Vec::new(),
             side_width: 260.0,
             navigation_expanded: false,
+            edit_rail_expanded: false,
+            recognition_disabled: false,
             recognition_model: None,
             recognition_robust: false,
+            analysis_workers: 0,
             onnx_runtime: None,
             similar_weights: [50.0; 5],
             similar_remembered: [50.0; 5],
@@ -324,8 +334,22 @@ impl Default for Workspace {
 
 impl Workspace {
     pub fn clap(&self) -> Option<ClapSettings> {
+        if self.recognition_disabled {
+            return None;
+        }
+        let folder = if let Some(custom) = self.recognition_model.clone() {
+            custom
+        } else {
+            let root = vasilka_catalog::bundle::root().ok()?;
+            if !root.join("portable.ini").is_file()
+                && !root.join(vasilka_catalog::bundle::FOLDER).is_dir()
+            {
+                return None;
+            }
+            root.join(vasilka_catalog::bundle::FOLDER)
+        };
         Some(ClapSettings {
-            folder: self.recognition_model.clone()?,
+            folder,
             runtime: self.onnx_runtime.clone(),
             profile: if self.recognition_robust {
                 vasilka_catalog::SemanticProfile::RobustV1
@@ -338,25 +362,28 @@ impl Workspace {
 
 #[derive(Clone, PartialEq)]
 pub struct ClapSettings {
-    folder: PathBuf,
-    runtime: Option<PathBuf>,
+    pub folder: PathBuf,
+    pub runtime: Option<PathBuf>,
     profile: vasilka_catalog::SemanticProfile,
 }
 
 impl ClapSettings {
     pub fn open(&self, db: &Catalog) -> Result<vasilka_catalog::ClapModel> {
+        // Keep a first scan from constructing a second copy of the text prototypes.
+        static OPEN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = OPEN.lock().unwrap_or_else(|e| e.into_inner());
         db.open_clap_profile(&self.folder, self.runtime.as_deref(), 2, self.profile)
     }
 }
 
 pub enum Recognition {
-    Validate,
     Test(PathBuf),
     Classify(Option<i64>),
 }
 
 pub struct Scan {
     pub roots: Vec<PathBuf>,
+    pub workers: usize,
     pub preferred: Option<PathBuf>,
     pub force: bool,
     pub clap: Option<ClapSettings>,
@@ -411,13 +438,52 @@ pub struct Browse {
 }
 
 pub enum Read {
-    Browse(Browse),
+    Browse(Box<Browse>),
     Projects,
     Tree,
     Folder(i64, i64),
-    Asset(u64, i64, Filters),
-    Random(u64, u64, Filters),
     SearchKeywords,
+}
+
+pub enum RandomSource {
+    Catalog(Filters),
+    Similar(Filters, Vec<i64>),
+    Explore(Vec<PathBuf>),
+}
+
+pub enum RandomSample {
+    Catalog(Box<AssetRow>),
+    Explore(PathBuf),
+}
+
+impl RandomSource {
+    fn pick(self, db: &Catalog, cancelled: &dyn Fn() -> bool) -> Result<Option<RandomSample>> {
+        match self {
+            Self::Catalog(filters) => Ok(db
+                .random_asset_cancellable(&filters.search(0), cancelled)?
+                .map(|row| RandomSample::Catalog(Box::new(row)))),
+            Self::Similar(filters, ids) => {
+                let mut search = filters.search(0);
+                search.include_missing = false;
+                for id in ids {
+                    if cancelled() {
+                        break;
+                    }
+                    if let Some(row) = db.search_asset(&search, id)?
+                        && PcmSource::can_start_playback(&row.source)
+                    {
+                        return Ok(Some(RandomSample::Catalog(Box::new(row))));
+                    }
+                }
+                Ok(None)
+            }
+            Self::Explore(paths) => Ok(paths
+                .into_iter()
+                .take_while(|_| !cancelled())
+                .find(|path| PcmSource::can_start_playback(path))
+                .map(RandomSample::Explore)),
+        }
+    }
 }
 
 pub enum Write {
@@ -438,7 +504,9 @@ pub enum Write {
     InheritLegacyColors(bool),
     TagFolder(i64, PathBuf, String),
     Tag(Vec<i64>, String, bool),
-    EditTags(Vec<i64>, String, String),
+    EditTags(Vec<i64>, String, String, bool),
+    ExportTags(PathBuf),
+    ImportTags(PathBuf),
     DefineTag(String, bool),
     FilenameAliases(String, String),
     SearchSynonyms(Option<Vec<Vec<String>>>),
@@ -474,8 +542,7 @@ pub enum Event {
     Folder(i64, i64, Result<Vec<FolderRow>>),
     Browse(Browse, Result<Vec<AssetRow>>, Option<Box<AssetRow>>),
     Wave(u64, Result<Wave>),
-    Asset(u64, Result<Option<Box<AssetRow>>>),
-    Random(u64, u64, Result<Option<Box<AssetRow>>>),
+    Random(u64, Result<Option<RandomSample>>),
     SearchKeywords(Result<Vec<String>>),
     IndexBrowseReady,
     Progress(String),
@@ -485,6 +552,8 @@ pub enum Event {
 
 pub struct Workers {
     pub read: Sender<Read>,
+    pub random: Sender<(u64, RandomSource)>,
+    pub random_generation: Arc<AtomicU64>,
     pub wave: Sender<WaveRequest>,
     pub write: Sender<Write>,
     pub events: Receiver<Event>,
@@ -502,11 +571,13 @@ fn emit(tx: &Sender<Event>, ctx: &egui::Context, event: Event) {
 impl Workers {
     pub fn spawn(path: PathBuf, ctx: &egui::Context, audio_pressure: Arc<AtomicBool>) -> Self {
         let (read, reads) = mpsc::channel();
+        let (random, random_requests) = mpsc::channel::<(u64, RandomSource)>();
         let (wave, waves) = mpsc::channel::<WaveRequest>();
         let (write, writes) = mpsc::channel();
         let (tx, events) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let browse_generation = Arc::new(AtomicU64::new(0));
+        let random_generation = Arc::new(AtomicU64::new(0));
         let wave_generation = Arc::new(AtomicU64::new(0));
 
         let (db, out, ui, latest) = (
@@ -527,6 +598,9 @@ impl Workers {
                     .filter(|(version, _)| *version == 1)
                     .and_then(|(_, data)| serde_json::from_value(data).ok())
                     .unwrap_or_default();
+                if workspace.show_tags {
+                    workspace.show_libraries = false;
+                }
                 workspace.filters.retain_available_tag_tiles(&tree.tags);
                 workspace.filters.limit_to_single_tag(None);
                 workspace.gain = workspace.gain.clamp(-60.0, 0.0);
@@ -560,23 +634,7 @@ impl Workers {
                         if latest.load(Relaxed) != request.generation {
                             continue;
                         }
-                        Event::Browse(request, result, restore)
-                    }
-                    Read::Asset(token, asset, filters) => Event::Asset(
-                        token,
-                        db.search_asset(&filters.search(0), asset)
-                            .map(|row| row.map(Box::new)),
-                    ),
-                    Read::Random(token, query, filters) => {
-                        if latest.load(Relaxed) != query {
-                            continue;
-                        }
-                        Event::Random(
-                            token,
-                            query,
-                            db.random_asset(&filters.search(0))
-                                .map(|row| row.map(Box::new)),
-                        )
+                        Event::Browse(*request, result, restore)
                     }
                     Read::SearchKeywords => Event::SearchKeywords(db.keyword_suggestions()),
                     Read::Projects => Event::Projects(db.projects(), None, None),
@@ -586,6 +644,24 @@ impl Workers {
                     }
                 };
                 emit(&out, &ui, event);
+            }
+        });
+
+        let (db, out, ui, latest) = (
+            Catalog::new(&path),
+            tx.clone(),
+            ctx.clone(),
+            random_generation.clone(),
+        );
+        thread::spawn(move || {
+            while let Ok((generation, source)) = random_requests.recv() {
+                let cancelled = || latest.load(Relaxed) != generation;
+                if !cancelled() {
+                    let result = source.pick(&db, &cancelled);
+                    if !cancelled() {
+                        emit(&out, &ui, Event::Random(generation, result));
+                    }
+                }
             }
         });
 
@@ -642,6 +718,31 @@ impl Workers {
                             emit(&tx, &ui, Event::Written(Err(error), false));
                         } else {
                             emit(&tx, &ui, Event::Tree(Tree::load(&db)));
+
+                            let progress = std::cell::Cell::new(false);
+                            let result = db.refresh_fl_projects(
+                                false,
+                                &|| stop.load(Relaxed),
+                                &|library, done, total| {
+                                    progress.set(true);
+                                    let message = format!(
+                                        "Checking FL Studio projects · {library} · {done}/{total}"
+                                    );
+                                    emit(&tx, &ui, Event::Progress(message));
+                                },
+                            );
+                            match result {
+                                Ok(0) if !progress.get() => {}
+                                Ok(count) => emit(
+                                    &tx,
+                                    &ui,
+                                    Event::Written(
+                                        Ok(format!("FL Studio · {count} samples updated")),
+                                        false,
+                                    ),
+                                ),
+                                Err(error) => emit(&tx, &ui, Event::Written(Err(error), false)),
+                            }
                         }
                         continue;
                     }
@@ -730,8 +831,16 @@ impl Workers {
                     Write::Tag(id, tag, value) => db
                         .set_tags(&id, &tag, Some(value))
                         .map(|_| "Tag updated".into()),
-                    Write::EditTags(ids, added, removed) => db
-                        .edit_tags(&ids, &added, &removed)
+                    Write::ExportTags(path) => db
+                        .export_user_tags(&path)
+                        .map(|count| format!("Exported {count} user tags")),
+                    Write::ImportTags(path) => {
+                        db.import_user_tags(&path).map(|(count, skipped)| {
+                            format!("Imported {count} user tags · {skipped} already defined")
+                        })
+                    }
+                    Write::EditTags(ids, added, removed, instrument) => db
+                        .edit_tags_in_group(&ids, &added, &removed, instrument)
                         .map(|_| "Tags updated".into()),
                     Write::DefineTag(label, instrument) => db
                         .define_tag(&label, instrument)
@@ -761,6 +870,8 @@ impl Workers {
         });
         Self {
             read,
+            random,
+            random_generation,
             wave,
             write,
             events,
@@ -779,7 +890,6 @@ fn recognition(
 ) -> Result<String> {
     let mut model = settings.open(db)?;
     match action {
-        Recognition::Validate => Ok("CLAP model validated".into()),
         Recognition::Test(path) => {
             let result = model.analyze(&path, &|| stop.load(Relaxed))?;
             Ok(format!(
@@ -818,7 +928,7 @@ fn index(
     (tx, ctx): (&Sender<Event>, &egui::Context),
 ) -> Result<String> {
     let last = std::sync::Mutex::new(Instant::now() - Duration::from_secs(1));
-    let (mut files, mut failed) = (0, 0);
+    let (mut files, mut failed, mut empty_wavs) = (0, 0, 0);
     let mut errors = Vec::new();
     let mut libraries = std::collections::BTreeSet::new();
     for root in scan.roots {
@@ -828,6 +938,7 @@ fn index(
         let report = db.index(
             &root,
             IndexOptions {
+                workers: scan.workers,
                 preferred: scan.preferred.as_deref(),
                 force: scan.force,
                 stop: &|| stop.load(Relaxed),
@@ -855,6 +966,7 @@ fn index(
             Ok(report) => {
                 files += report.discovered;
                 failed += report.failed;
+                empty_wavs += report.skipped_empty_wavs;
                 errors.extend(report.errors.into_iter().take(2));
                 libraries.extend(report.library_id);
             }
@@ -899,8 +1011,7 @@ fn index(
                 semantic = format!(" · CLAP {analyzed} analyzed · {reused} reused");
             }
             Err(error) => {
-                failed += 1;
-                errors.push(format!("CLAP · {error}"));
+                semantic = format!(" · DSP and filename tags only · CLAP unavailable ({error})");
             }
         }
     }
@@ -912,8 +1023,13 @@ fn index(
     let detail = errors
         .first()
         .map_or(String::new(), |error| format!(" · {error}"));
+    let skipped = if empty_wavs > 0 {
+        format!(" · {empty_wavs} empty WAV files skipped")
+    } else {
+        String::new()
+    };
     Ok(format!(
-        "{status} · {files} discovered · {failed} failed{semantic}{detail}"
+        "{status} · {files} discovered · {failed} failed{skipped}{semantic}{detail}"
     ))
 }
 
@@ -1328,6 +1444,45 @@ mod tests {
         assert_eq!(filters.search(0).tag_groups, vec![vec!["<no tag>"]]);
         filters.toggle_tag_tile(0, "<no tag>", false);
         assert!(filters.search(0).tag_groups.is_empty());
+    }
+
+    #[test]
+    fn random_skips_invalid_files_in_similar_and_explore() {
+        let temp = tempfile::tempdir().unwrap();
+        let library = temp.path().join("samples");
+        std::fs::create_dir(&library).unwrap();
+        let paths = [library.join("broken.wav"), library.join("intact.wav")];
+        let clip = vasilka_media::Clip {
+            data: vec![0.4; 2048],
+            rate: 8000,
+            channels: 1,
+            markers: Default::default(),
+        };
+        for path in &paths {
+            vasilka_catalog::save_wav(path, &clip, vasilka_media::Encoding::Pcm16).unwrap();
+        }
+        let db = Catalog::new(temp.path().join("catalog.sqlite"));
+        db.index(&library, IndexOptions::default()).unwrap();
+        let ids = paths
+            .iter()
+            .map(|path| {
+                db.search(&Search {
+                    text: path.file_stem().unwrap().to_string_lossy().into(),
+                    ..Search::default()
+                })
+                .unwrap()
+                .remove(0)
+                .id
+            })
+            .collect();
+        std::fs::write(&paths[0], b"RIFF").unwrap();
+
+        let ranked = RandomSource::Similar(Filters::default(), ids);
+        let explored = RandomSource::Explore(paths.to_vec());
+        assert!(matches!(ranked.pick(&db, &|| false).unwrap(),
+            Some(RandomSample::Catalog(row)) if row.source == paths[1].canonicalize().unwrap()));
+        assert!(matches!(explored.pick(&db, &|| false).unwrap(),
+            Some(RandomSample::Explore(path)) if path == paths[1]));
     }
 
     #[test]

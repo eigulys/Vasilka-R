@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     fs,
     path::{Component, Path, PathBuf},
     sync::{
@@ -43,10 +43,23 @@ pub struct IndexOptions<'a> {
     pub heartbeat: &'a (dyn Fn() + Sync),
 }
 
+impl IndexOptions<'_> {
+    pub fn worker_limit() -> usize {
+        std::thread::available_parallelism().map_or(1, usize::from)
+    }
+
+    pub fn analysis_workers(requested: usize, available: usize) -> usize {
+        if requested == 0 {
+            available.saturating_sub(2).clamp(1, 4)
+        } else {
+            requested.min(available.max(1))
+        }
+    }
+}
+
 impl Default for IndexOptions<'_> {
     fn default() -> Self {
-        let workers = std::thread::available_parallelism()
-            .map_or(1, |n| n.get().saturating_sub(2).clamp(1, 4));
+        let workers = Self::analysis_workers(0, Self::worker_limit());
         Self {
             force: false,
             workers,
@@ -64,6 +77,7 @@ impl Default for IndexOptions<'_> {
 pub struct IndexReport {
     pub library_id: Option<i64>,
     pub discovered: usize,
+    pub skipped_empty_wavs: usize,
     pub decoded: usize,
     pub file_hashes: usize,
     pub peak_bytes_written: u64,
@@ -88,6 +102,7 @@ impl IndexReport {
 struct Discovered {
     path: PathBuf,
     stamp: Stamp,
+    empty_wave: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -167,9 +182,11 @@ impl Catalog {
     fn index_inner(
         &self,
         root: &Path,
-        options: IndexOptions<'_>,
+        mut options: IndexOptions<'_>,
         only: Option<&Path>,
     ) -> Result<IndexReport> {
+        options.workers =
+            IndexOptions::analysis_workers(options.workers, IndexOptions::worker_limit());
         let mut writer = self.writer()?;
         let mut report = IndexReport::default();
         let root = match root.canonicalize().and_then(|p| {
@@ -309,6 +326,7 @@ impl Catalog {
         {
             let tx = writer.db.transaction()?;
             if report.complete_walk {
+                mark_projects_current(&tx, library)?;
                 report.marked_missing = tx.execute(
                     "UPDATE library_assets SET missing=1 WHERE library_id=?1 AND seen_epoch<>?2 AND missing=0 AND excluded=0
                      AND NOT EXISTS(SELECT 1 FROM versions v JOIN assets a ON a.path_key=v.path_key
@@ -341,7 +359,7 @@ impl Catalog {
     ) -> Result<usize> {
         let mut pending = 0;
         let mut cursor = 0;
-        let max_workers = options.workers.clamp(1, IndexOptions::default().workers);
+        let max_workers = options.workers;
         let limit = max_workers * 16;
         let preferred = options
             .preferred
@@ -551,11 +569,20 @@ fn probe_candidates(
     let paths = std::mem::take(candidates);
     let stat = |path: PathBuf| {
         (options.heartbeat)();
-        let stamp = Stamp::read(&path);
-        (path, stamp)
+        let probe = Stamp::read(&path).and_then(|stamp| {
+            let empty_wave = path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
+                && vasilka_media::wave_has_no_audio(&path)?;
+            if empty_wave && Stamp::read(&path)? != stamp {
+                return Err(std::io::Error::other("WAV changed during discovery"));
+            }
+            Ok((stamp, empty_wave))
+        });
+        (path, probe)
     };
     // Keep at most two metadata requests in flight on one volume and preserve discovery order.
-    let result = if paths.len() > 1 && options.workers > 1 && IndexOptions::default().workers > 1 {
+    let result = if paths.len() > 1 && options.workers > 1 {
         let (first, second) = paths.split_at(paths.len().div_ceil(2));
         std::thread::scope(|scope| {
             let worker = scope.spawn(|| first.iter().cloned().map(stat).collect::<Vec<_>>());
@@ -570,8 +597,12 @@ fn probe_candidates(
     candidates.reserve(BATCH);
     result
         .into_iter()
-        .filter_map(|(path, stamp)| match stamp {
-            Ok(stamp) => Some(Discovered { path, stamp }),
+        .filter_map(|(path, probe)| match probe {
+            Ok((stamp, empty_wave)) => Some(Discovered {
+                path,
+                stamp,
+                empty_wave,
+            }),
             Err(error) => {
                 *complete = false;
                 report.error(format!("{}: {error}", paths::display(&path)));
@@ -642,10 +673,43 @@ fn commit_discovery(
     let (library, epoch) = scope;
     let folders = &mut discovery.folders;
     let tx = db.transaction()?;
+    let mut affected_libraries = BTreeSet::new();
     for entry in batch.drain(..) {
         let path = &entry.path;
         let relative = contained_relative(root, path)
             .ok_or_else(|| invalid("walk returned a path outside the library"))?;
+        let key = paths::key(path);
+        if tx
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM versions WHERE path_key=?1 AND state<>'ready')",
+            )?
+            .query_row([&key], |r| r.get::<_, bool>(0))?
+        {
+            continue;
+        }
+        if entry.empty_wave {
+            tx.prepare_cached(
+                "UPDATE library_assets SET seen_epoch=?2 WHERE library_id=?1
+                 AND asset_id=(SELECT id FROM assets WHERE path_key=?3)",
+            )?
+            .execute(params![library, epoch, key])?;
+            if !Stamp::read(path).is_ok_and(|stamp| stamp == entry.stamp) {
+                report.changed_during_read += 1;
+                continue;
+            }
+            report.skipped_empty_wavs += 1;
+            let newly_rejected: Option<i64> = tx
+                .prepare_cached(
+                    "INSERT OR IGNORE INTO empty_wave_assets(asset_id)
+                 SELECT id FROM assets WHERE path_key=?1 RETURNING asset_id",
+                )?
+                .query_row([&key], |r| r.get(0))
+                .optional()?;
+            if let Some(id) = newly_rejected {
+                collect_asset_libraries(&tx, id, &mut affected_libraries)?;
+            }
+            continue;
+        }
         let parent = relative.parent().unwrap_or_else(|| Path::new(""));
         if folders.len() >= 4096 {
             folders.clear();
@@ -657,15 +721,6 @@ fn commit_discovery(
             folders.insert(parent.into(), id);
             id
         };
-        let key = paths::key(path);
-        if tx
-            .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM versions WHERE path_key=?1 AND state<>'ready')",
-            )?
-            .query_row([&key], |r| r.get::<_, bool>(0))?
-        {
-            continue;
-        }
         let indexed = tx
             .prepare_cached("SELECT id FROM assets WHERE path_key=?1")?
             .query_row([&key], |r| r.get::<_, i64>(0))
@@ -676,13 +731,20 @@ fn commit_discovery(
             None
         };
         let id = if let Some(id) = indexed.or(renamed) {
+            let restored = tx
+                .prepare_cached("DELETE FROM empty_wave_assets WHERE asset_id=?1")?
+                .execute([id])?
+                != 0;
+            if restored {
+                collect_asset_libraries(&tx, id, &mut affected_libraries)?;
+            }
             tx.prepare_cached(
                 "UPDATE assets SET path_key=?2,path=?3,display_path=?4,filename=?5,size=?6,mtime_ns=?7,file_identity=?8,
                  missing=0,generation=generation+(size IS NOT ?6 OR mtime_ns IS NOT ?7 OR
                  (file_identity IS NOT NULL AND file_identity IS NOT ?8) OR ?9 OR ?10)
                  WHERE id=?1 AND (size IS NOT ?6 OR mtime_ns IS NOT ?7 OR file_identity IS NOT ?8 OR missing OR ?9 OR ?10)",
             )?.execute(params![id,key,paths::encode(path),paths::display(path),paths::filename(path),
-                entry.stamp.size,entry.stamp.mtime,entry.stamp.identity,force,renamed.is_some()])?;
+                entry.stamp.size,entry.stamp.mtime,entry.stamp.identity,force || restored,renamed.is_some()])?;
             if renamed.is_some() {
                 project_search_after_rename(&tx, id, path)?;
             }
@@ -700,21 +762,7 @@ fn commit_discovery(
         };
         let folder_bpm = analysis::folder_bpm(path, root);
         let (flp_bpm, flp_candidates, flp_metadata) =
-            match discovery.projects.associate(path, folder_bpm) {
-                Some(association) => {
-                    let metadata = Some(serde_json::to_string(&flp::FlMetadata {
-                        projects: association.projects,
-                        creation: sample_creation(&tx, path)?,
-                    })?);
-                    match association.tempo {
-                        flp::Tempo::Project(bpm) => (Some(bpm), None, metadata),
-                        flp::Tempo::Candidates(bpms) => {
-                            (None, Some(serde_json::to_string(&bpms)?), metadata)
-                        }
-                    }
-                }
-                None => (None, None, None),
-            };
+            project_fields(&tx, &mut discovery.projects, path, folder_bpm)?;
         let context:Option<i64>=tx.prepare_cached(
             "INSERT INTO library_assets(library_id,asset_id,folder_id,seen_epoch,folder_bpm,flp_bpm,flp_candidates,flp_metadata)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
@@ -722,27 +770,9 @@ fn commit_discovery(
                  folder_bpm=?5,flp_bpm=?6,flp_candidates=?7,flp_metadata=?8,flp_loop=0
              RETURNING context_generation",
         )?.query_row(params![library,id,folder_id,epoch,folder_bpm,flp_bpm,flp_candidates,flp_metadata],|r|r.get(0))?;
-        tags::sync_fl_membership(&tx, id, library, flp_metadata.is_some())?;
+        tags::sync_fl_membership(&tx, id, library, flp_metadata.as_deref())?;
         if (flp_bpm.is_some() || flp_candidates.is_some()) && indexed.is_some() {
-            let evidence = tx.prepare_cached(
-                "SELECT coalesce(1.0*(m.loop_end-m.loop_start)/m.rate, 1.0*m.frames/m.rate, 0.0),d.rms,d.detected_bpm
-                 FROM assets a JOIN media m ON m.asset_id=a.id AND m.generation=a.generation
-                 JOIN descriptors d ON d.asset_id=a.id AND d.generation=a.generation WHERE a.id=?1",
-            )?.query_row([id], |r| Ok(TempoEvidence {
-                seconds: r.get(0)?,
-                rms: r.get::<_, Option<f64>>(1)?.unwrap_or(-120.0),
-                detected: r.get(2)?,
-            })).optional()?;
-            if let Some(evidence) = evidence {
-                update_flp_tempo(
-                    &tx,
-                    id,
-                    library,
-                    flp_bpm,
-                    flp_candidates.as_deref(),
-                    evidence,
-                )?;
-            }
+            refresh_tempo(&tx, id, library, flp_bpm, flp_candidates.as_deref())?;
         }
         if context.is_none() && indexed.is_some() {
             let ready: Option<(i64, Option<f64>)> = tx
@@ -761,9 +791,144 @@ fn commit_discovery(
         }
         report.discovered += 1;
     }
+    if !affected_libraries.is_empty() {
+        for library in affected_libraries {
+            refresh_folder_counts(&tx, library)?;
+        }
+        bump(&tx, "features")?;
+    }
     bump(&tx, "browse")?;
     tx.commit()?;
     Ok(())
+}
+
+fn collect_asset_libraries(db: &Connection, id: i64, libraries: &mut BTreeSet<i64>) -> Result<()> {
+    let mut query = db.prepare_cached("SELECT library_id FROM library_assets WHERE asset_id=?1")?;
+    for library in query.query_map([id], |r| r.get::<_, i64>(0))? {
+        libraries.insert(library?);
+    }
+    Ok(())
+}
+
+type ProjectFields = (Option<f64>, Option<String>, Option<String>);
+
+fn project_fields(
+    db: &Connection,
+    projects: &mut flp::Projects,
+    path: &Path,
+    folder_bpm: Option<f64>,
+) -> Result<ProjectFields> {
+    let (flp_bpm, flp_candidates, flp_metadata) = match projects.associate(path, folder_bpm) {
+        Some(association) => {
+            let metadata = Some(serde_json::to_string(&flp::FlMetadata {
+                projects: association.projects,
+                creation: sample_creation(db, path)?,
+            })?);
+            match association.tempo {
+                flp::Tempo::Project(bpm) => (Some(bpm), None, metadata),
+                flp::Tempo::Candidates(bpms) => {
+                    (None, Some(serde_json::to_string(&bpms)?), metadata)
+                }
+            }
+        }
+        None => (None, None, None),
+    };
+    Ok((flp_bpm, flp_candidates, flp_metadata))
+}
+
+fn refresh_tempo(
+    db: &Connection,
+    id: i64,
+    library: i64,
+    flp_bpm: Option<f64>,
+    flp_candidates: Option<&str>,
+) -> Result<()> {
+    let evidence = db.prepare_cached(
+                "SELECT coalesce(1.0*(m.loop_end-m.loop_start)/m.rate, 1.0*m.frames/m.rate, 0.0),d.rms,d.detected_bpm
+                 FROM assets a JOIN media m ON m.asset_id=a.id AND m.generation=a.generation
+                 JOIN descriptors d ON d.asset_id=a.id AND d.generation=a.generation WHERE a.id=?1",
+            )?.query_row([id], |r| Ok(TempoEvidence {
+                seconds: r.get(0)?,
+                rms: r.get::<_, Option<f64>>(1)?.unwrap_or(-120.0),
+                detected: r.get(2)?,
+            })).optional()?;
+    if let Some(evidence) = evidence {
+        update_flp_tempo(db, id, library, flp_bpm, flp_candidates, evidence)?;
+    }
+    Ok(())
+}
+
+fn mark_projects_current(db: &Connection, library: i64) -> Result<()> {
+    db.execute(
+        "INSERT OR REPLACE INTO settings VALUES(?1,1,'true')",
+        [format!("fl-projects-v2-{library}")],
+    )?;
+    Ok(())
+}
+
+impl Catalog {
+    /// Update existing catalog rows without decoding samples or changing library membership.
+    pub fn refresh_fl_projects(
+        &self,
+        force: bool,
+        stop: &dyn Fn() -> bool,
+        progress: &dyn Fn(&str, usize, usize),
+    ) -> Result<usize> {
+        let mut projects = flp::Projects::default();
+        let mut updated = 0;
+        for library in self.libraries()?.into_iter().filter(|l| l.enabled) {
+            let key = format!("fl-projects-v2-{}", library.id);
+            if (!force && self.setting(&key)?.is_some()) || !library.root.is_dir() {
+                continue;
+            }
+            let mut writer = self.writer_with_timeout(std::time::Duration::from_millis(1500))?;
+            tags::seed(&writer.db)?;
+            let rows = writer
+                .db
+                .prepare(
+                    "SELECT a.id,a.path,m.folder_bpm,m.flp_metadata IS NOT NULL
+                 FROM library_assets m JOIN assets a ON a.id=m.asset_id
+                 WHERE m.library_id=?1 AND NOT m.missing AND NOT m.excluded",
+                )?
+                .query_map([library.id], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, Vec<u8>>(1)?,
+                        r.get::<_, Option<f64>>(2)?,
+                        r.get::<_, bool>(3)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for (index, batch) in rows.chunks(BATCH).enumerate() {
+                progress(&library.name, index * BATCH, rows.len());
+                let mut changed = 0;
+                let tx = writer.db.transaction()?;
+                for (id, raw, hint, previous) in batch {
+                    if stop() {
+                        return Ok(updated);
+                    }
+                    let path = paths::decode(raw);
+                    let (bpm, candidates, metadata) =
+                        project_fields(&tx, &mut projects, &path, *hint)?;
+                    if metadata.is_none() && (!force || !previous || !path.is_file()) {
+                        continue;
+                    }
+                    tx.prepare_cached("UPDATE library_assets SET flp_metadata=?3,flp_candidates=?4,flp_bpm=?5,flp_loop=0 WHERE library_id=?1 AND asset_id=?2")?
+                        .execute(params![library.id,id,metadata,candidates,bpm])?;
+                    refresh_tempo(&tx, *id, library.id, bpm, candidates.as_deref())?;
+                    tags::sync_fl_membership(&tx, *id, library.id, metadata.as_deref())?;
+                    changed += 1;
+                }
+                if changed != 0 {
+                    bump(&tx, "browse")?;
+                }
+                tx.commit()?;
+                updated += changed;
+            }
+            mark_projects_current(&writer.db, library.id)?;
+        }
+        Ok(updated)
+    }
 }
 
 fn sample_creation(db: &Connection, path: &Path) -> Result<Option<flp::SampleCreation>> {
@@ -1095,7 +1260,7 @@ fn publish(db: &Connection, work: &Work, value: &Analysis) -> Result<()> {
             now()
         ])?;
     }
-    db.prepare_cached("DELETE FROM asset_tags WHERE asset_id=?1 AND state='automatic' AND provenance!='filename-rule' AND (provenance!='clap' OR generation<>?2)")?
+    db.prepare_cached("DELETE FROM asset_tags WHERE asset_id=?1 AND state='automatic' AND provenance NOT IN ('filename-rule','fl-studio') AND (provenance!='clap' OR generation<>?2)")?
         .execute(params![work.id,work.generation])?;
     let mut insert = db.prepare_cached("INSERT INTO asset_tags(asset_id,tag_id,provenance,state,generation) VALUES (?1,?2,?3,'automatic',?4)")?;
     for (tag, source) in tags::automatic(&work.path, value) {

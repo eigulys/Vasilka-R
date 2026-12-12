@@ -4,6 +4,7 @@
 mod analysis;
 mod atomic_file;
 mod browse;
+pub mod bundle;
 mod clap_model;
 mod file_actions;
 mod flp;
@@ -56,6 +57,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("schema/009.sql"),
     include_str!("schema/010.sql"),
     include_str!("schema/011.sql"),
+    include_str!("schema/012.sql"),
 ];
 
 #[derive(Clone, Debug)]
@@ -107,6 +109,10 @@ impl Catalog {
     }
 
     fn writer(&self) -> Result<Writer> {
+        self.writer_with_timeout(Duration::ZERO)
+    }
+
+    fn writer_with_timeout(&self, timeout: Duration) -> Result<Writer> {
         if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent)?;
         }
@@ -116,12 +122,22 @@ impl Catalog {
             .create(true)
             .truncate(false)
             .open(self.path.with_added_extension("writer.lock"))?;
-        lock.try_lock().map_err(|error| {
-            io::Error::other(format!(
-                "cannot acquire catalog writer {}: {error}",
-                self.path.display()
-            ))
-        })?;
+        let started = std::time::Instant::now();
+        loop {
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(fs::TryLockError::WouldBlock) if started.elapsed() < timeout => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(error) => {
+                    return Err(io::Error::other(format!(
+                        "cannot acquire catalog writer {}: {error}",
+                        self.path.display()
+                    ))
+                    .into());
+                }
+            }
+        }
         let mut db = Connection::open(&self.path)?;
         db.busy_timeout(Duration::from_secs(5))?;
         db.pragma_update(None, "foreign_keys", true)?;
@@ -169,6 +185,16 @@ impl Catalog {
                         tags::project_search(&tx, id?)?;
                     }
                     bump(&tx, "browse")?;
+                }
+                12 => {
+                    let mut query = tx.prepare(
+                        "SELECT DISTINCT m.library_id FROM library_assets m JOIN empty_wave_assets e USING(asset_id)",
+                    )?;
+                    for library in query.query_map([], |row| row.get::<_, i64>(0))? {
+                        refresh_folder_counts(&tx, library?)?;
+                    }
+                    bump(&tx, "browse")?;
+                    bump(&tx, "features")?;
                 }
                 _ => {}
             }
@@ -296,7 +322,10 @@ fn folder(db: &Connection, library: i64, relative: &Path) -> Result<i64> {
 fn refresh_folder_counts(db: &Connection, library: i64) -> rusqlite::Result<()> {
     db.execute(
         "WITH RECURSIVE totals(id,n) AS (
-            SELECT folder_id,count(*) FROM library_assets WHERE library_id=?1 AND missing=0 AND excluded=0 AND folder_id IS NOT NULL GROUP BY folder_id
+            SELECT folder_id,count(*) FROM library_assets m
+            WHERE library_id=?1 AND missing=0 AND excluded=0 AND folder_id IS NOT NULL
+              AND NOT EXISTS(SELECT 1 FROM empty_wave_assets e WHERE e.asset_id=m.asset_id)
+            GROUP BY folder_id
             UNION ALL SELECT f.parent_id,t.n FROM totals t JOIN folders f ON f.id=t.id WHERE f.parent_id IS NOT NULL
          ), sums AS (SELECT id,sum(n) n FROM totals GROUP BY id)
          UPDATE folders SET asset_count=coalesce((SELECT n FROM sums WHERE sums.id=folders.id),0) WHERE library_id=?1",

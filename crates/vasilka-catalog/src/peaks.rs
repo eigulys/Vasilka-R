@@ -362,9 +362,8 @@ impl Catalog {
     }
 
     pub fn rebuild_peaks(&self, id: i64, cap: u64, stop: &dyn Fn() -> bool) -> Result<()> {
-        let mut writer = self.writer()?;
         let (generation,path,size,mtime,identity): SourceRecord =
-            writer.db.query_row("SELECT generation,path,size,mtime_ns,file_identity FROM assets WHERE id=?1 AND missing=0",
+            self.reader()?.query_row("SELECT generation,path,size,mtime_ns,file_identity FROM assets WHERE id=?1 AND missing=0",
                 [id],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
         let path = paths::decode(&path);
         let stamp = Stamp::read(&path)?;
@@ -378,7 +377,12 @@ impl Catalog {
         let mut source = vasilka_media::PcmSource::open(&path)?;
         let info = source.info();
         let channels = info.channels.count();
-        let mut builder = Builder::new(&self.cache, info.sample_rate, channels, cap)?;
+        // Decode without a writer lease. A private staging directory keeps
+        // intermediate files out of a concurrent cache cleanup.
+        let staging = tempfile::Builder::new()
+            .prefix("wave-")
+            .tempdir_in(&self.cache)?;
+        let mut builder = Builder::new(staging.path(), info.sample_rate, channels, cap)?;
         let mut buffer = vec![0.0; 4096 * channels];
         loop {
             if stop() {
@@ -391,11 +395,28 @@ impl Catalog {
             builder.push(&buffer[..frames * channels])?;
         }
         let artifact = builder.finish(id, generation)?;
-        if Stamp::read(&path).ok().as_ref() != Some(&stamp) {
-            let _ = fs::remove_file(self.cache.join(&artifact.file));
+        if stop() {
+            return Err(invalid("waveform cancelled"));
+        }
+        let mut writer = self.writer()?;
+        let tx = writer.db.transaction()?;
+        let current:bool=tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM assets WHERE id=?1 AND generation=?2 AND path=?3 AND missing=0)",
+            params![id,generation,paths::encode(&path)], |r|r.get(0))?;
+        if !current || Stamp::read(&path).ok().as_ref() != Some(&stamp) {
             return Err(invalid("waveform source changed during decode"));
         }
-        let tx = writer.db.transaction()?;
+        let replaced: Option<String> = tx
+            .query_row(
+                "SELECT file FROM peak_artifacts WHERE asset_id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        crate::atomic_file::rename_new(
+            &staging.path().join(&artifact.file),
+            &self.cache.join(&artifact.file),
+        )?;
         tx.execute(
             "INSERT OR REPLACE INTO peak_artifacts VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
             params![
@@ -410,7 +431,23 @@ impl Catalog {
             ],
         )?;
         tx.commit()?;
-        self.cleanup_peaks(&mut writer.db, cap)?;
+        // Avoid walking the entire cache on every missing tile. A full
+        // eviction pass is only necessary when publishing exceeds the cap.
+        if let Some(old) = replaced
+            && old.starts_with(&format!("peak-{id}-"))
+            && old.ends_with(".vpk")
+            && Path::new(&old).components().count() == 1
+        {
+            let _ = fs::remove_file(self.cache.join(old));
+        }
+        let bytes: u64 = writer.db.query_row(
+            "SELECT coalesce(sum(size),0) FROM peak_artifacts",
+            [],
+            |r| r.get(0),
+        )?;
+        if bytes > cap {
+            self.cleanup_peaks(&mut writer.db, cap)?;
+        }
         Ok(())
     }
 

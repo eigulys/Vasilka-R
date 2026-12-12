@@ -401,6 +401,7 @@ struct Rendered {
 pub struct Actions {
     pub stop: bool,
     pub play_preview: bool,
+    pub stop_playback: bool,
     pub drag: Option<PathBuf>,
     pub selection: Option<(u64, u64)>,
 }
@@ -1440,6 +1441,7 @@ impl Editor {
         ui: &mut egui::Ui,
         selection: Option<(u64, u64)>,
         cursor: u64,
+        playing: bool,
         toolbar: crate::catalog::Toolbar,
     ) -> Actions {
         let mut actions = Actions::default();
@@ -1514,21 +1516,31 @@ impl Editor {
                     {
                         self.save_version();
                     }
-                    let label = if self.preview_active {
-                        "Stop preview"
-                    } else {
-                        "Preview"
-                    };
+                    let stop = self.preview_active && playing;
                     if ui
-                        .button(label)
-                        .on_hover_text("Audition the rendered sample")
+                        .button(if stop { "Stop preview" } else { "Preview" })
+                        .on_hover_text(if stop {
+                            "Stop audio and keep the processed waveform"
+                        } else {
+                            "Audition the rendered sample"
+                        })
                         .clicked()
                     {
-                        if self.preview_active {
-                            actions.stop = self.release();
+                        if stop {
+                            actions.stop_playback = true;
                         } else {
                             actions.play_preview = self.start_preview(key.0.clone(), key.1);
                         }
+                    }
+                    if self.preview_active
+                        && ui
+                            .button("Original")
+                            .on_hover_text(
+                                "Return to the working sample without changing FX settings",
+                            )
+                            .clicked()
+                    {
+                        actions.stop = self.release();
                     }
                 });
                 ui.horizontal_wrapped(|ui| {
@@ -3585,7 +3597,7 @@ mod tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        editor.show(ui, None, 0, crate::catalog::Toolbar::default());
+                        editor.show(ui, None, 0, false, crate::catalog::Toolbar::default());
                     });
                 },
             )

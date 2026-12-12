@@ -1,0 +1,53 @@
+name: Check portable Windows release
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release tag
+        required: true
+      sha256:
+        description: Expected ZIP SHA-256
+        required: true
+permissions: {}
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-2025
+    timeout-minutes: 12
+    # Reading an unpublished release requires push access. No checkout or third-party actions.
+    permissions:
+      contents: write
+    steps:
+      - name: Fetch and authenticate package
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          EXPECTED: ${{ inputs.sha256 }}
+        run: |
+          if ($env:VERSION -notmatch '^v\d+\.\d+\.\d+$' -or $env:EXPECTED -notmatch '^[a-fA-F0-9]{64}$') { throw 'Invalid inputs' }
+          $zip = "vasilka-$env:VERSION-windows-x64.zip"
+          gh release download $env:VERSION --repo $env:GITHUB_REPOSITORY --pattern $zip
+          if ($LASTEXITCODE -or (Get-FileHash $zip).Hash -ne $env:EXPECTED) { throw 'Package verification failed' }
+          Expand-Archive -LiteralPath $zip -DestinationPath 'portable copy'
+      - name: Run local inference without Python or network
+        shell: pwsh
+        run: |
+          $base = (Resolve-Path 'portable copy').Path
+          if (Test-Path "$base/data") { throw 'Unexpected user data' }
+          foreach ($binary in 'vasilka.exe','sample-atlas.exe','vasilka-desktop.exe','runtime/ffmpeg.exe','runtime/ffprobe.exe') {
+            $path = (Resolve-Path "$base/$binary").Path
+            New-NetFirewallRule -DisplayName "Offline test $binary" -Direction Outbound -Program $path -Action Block | Out-Null
+          }
+          $env:PATH = "$env:SystemRoot\System32"
+          if (Get-Command python,python3,py -ErrorAction SilentlyContinue) { throw 'Python in test path' }
+          $env:VASILKA_RUST_HOME = $env:ORT_DYLIB_PATH = $null
+          $report = & "$base/vasilka.exe" clap-check | ConvertFrom-Json
+          if ($LASTEXITCODE -or !$report.validated) { throw 'First run failed' }
+          $report.model
+          $again = & "$base/sample-atlas.exe" clap-check | ConvertFrom-Json
+          if ($LASTEXITCODE -or $again.model -ne $report.model) { throw 'Restart failed' }
+          & "$base/runtime/ffprobe.exe" -version
+          if ($LASTEXITCODE) { throw 'ffprobe failed' }
+          & "$base/runtime/ffmpeg.exe" -version
+          if ($LASTEXITCODE) { throw 'ffmpeg failed' }

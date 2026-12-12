@@ -76,7 +76,9 @@ impl Catalog {
         if key.is_empty() || version < 1 {
             return Err(invalid("invalid setting key or version"));
         }
-        let mut writer = self.writer()?;
+        // The waveform worker may be repairing a missing peak cache while
+        // the desktop saves its state. Keep the wait below the shutdown budget.
+        let mut writer = self.writer_with_timeout(std::time::Duration::from_millis(1500))?;
         let tx = writer.db.transaction()?;
         tx.execute(
             "INSERT INTO settings VALUES(?1,?2,?3)

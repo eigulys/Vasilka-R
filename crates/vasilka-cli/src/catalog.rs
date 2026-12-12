@@ -487,7 +487,7 @@ pub fn exclusion(catalog: &Catalog, args: Exclusion) -> Result<()> {
 struct Model {
     /// Folder containing the local ONNX audio and text pair and tokenizer files.
     #[arg(long)]
-    model: PathBuf,
+    model: Option<PathBuf>,
     /// Local ONNX Runtime library. Defaults to ORT_DYLIB_PATH.
     #[arg(long)]
     runtime: Option<PathBuf>,
@@ -505,7 +505,7 @@ pub struct ClapCheck {
 pub fn clap_check(catalog: &Catalog, args: ClapCheck) -> Result<()> {
     interruptible()?;
     let mut model = catalog.open_clap(
-        &args.model.model,
+        &args.model.model.unwrap_or(vasilka_catalog::bundle::root()?.join(vasilka_catalog::bundle::FOLDER)),
         args.model.runtime.as_deref(),
         args.model.threads,
     )?;
@@ -529,7 +529,7 @@ pub struct Classify {
 pub fn classify(catalog: &Catalog, args: Classify) -> Result<()> {
     interruptible()?;
     let mut model = catalog.open_clap(
-        &args.model.model,
+        &args.model.model.unwrap_or(vasilka_catalog::bundle::root()?.join(vasilka_catalog::bundle::FOLDER)),
         args.model.runtime.as_deref(),
         args.model.threads,
     )?;

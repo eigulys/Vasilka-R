@@ -51,6 +51,17 @@ fn tone(path: &Path, frequency: f64) {
     );
 }
 
+#[test]
+fn explicit_analysis_threads_can_exceed_auto_but_not_cpu_capacity() {
+    let count = IndexOptions::analysis_workers;
+    assert_eq!(count(0, 1), 1);
+    assert_eq!(count(0, 4), 2);
+    assert_eq!(count(0, 8), 4);
+    assert_eq!(count(6, 8), 6);
+    assert_eq!(count(32, 32), 32);
+    assert_eq!(count(32, 2), 2);
+}
+
 fn drop_flp_columns(connection: &Connection) {
     connection
         .execute_batch(
@@ -121,7 +132,7 @@ fn flp_metadata_follows_playlist_tracks_and_only_dates_related_samples() {
     events.extend(clip(3, 0));
     events.extend(clip(20480 + 12, 1));
     events.extend([238, 4, 0, 0, 0, 0]);
-    text(&mut events, 239, "Gitara");
+    text(&mut events, 239, "Guitar");
     events.extend([238, 4, 1, 0, 0, 0]);
     text(&mut events, 239, "Ritmas");
     events.extend([99, 2, 0, 233, 60]);
@@ -148,12 +159,17 @@ fn flp_metadata_follows_playlist_tracks_and_only_dates_related_samples() {
             .iter()
             .any(|tag| tag.id == "fls" && tag.label == "FLS")
     );
+    assert!(
+        take.tags
+            .iter()
+            .any(|tag| tag.id == "guitars" && tag.provenance == "fl-studio")
+    );
     let metadata = take.fl_studio.as_ref().unwrap();
     assert_eq!(metadata.projects.len(), 1);
     assert_eq!(metadata.projects[0].name, "Žiemos sesija");
     assert_eq!(
         metadata.projects[0].tracks,
-        ["Antras miksas", "Gitara", "Ritmas"]
+        ["Antras miksas", "Guitar", "Ritmas"]
     );
     assert_eq!(metadata.creation.unwrap().year, 2012);
     assert_eq!(
@@ -260,7 +276,7 @@ fn flp_tempo_uses_project_context_and_refreshes_when_only_projects_change() {
     assert_eq!(unresolved.bpm, None);
     assert!(unresolved.fl_studio.is_some());
     assert!(unresolved.tags.iter().any(|tag| tag.id == "fls"));
-    assert_eq!(row("loop 123bpm.wav").bpm, Some(123.0));
+    assert_eq!(row("loop 123bpm.wav").bpm, Some(106.0));
 
     modern_flp(&root.join("Other.flp"), 96, Some("būgnų loop.wav"));
     let refreshed = catalog.index(&root, IndexOptions::default()).unwrap();
@@ -312,6 +328,191 @@ fn edit_tags_keeps_unchanged_automatic_tags_and_preserves_multiword_tags() {
             .all(|tag| !["kicks", "beat box"].contains(&tag.id.as_str()))
     );
     assert!(tags.iter().any(|tag| tag.id == "room sound"));
+}
+
+#[test]
+fn random_skips_a_wav_that_lost_its_data_chunk_after_indexing() {
+    let temp = tempdir().unwrap();
+    let root = temp.path().join("library");
+    fs::create_dir(&root).unwrap();
+    let broken = root.join("broken.wav");
+    let good = root.join("good.wav");
+    tone(&broken, 220.0);
+    tone(&good, 330.0);
+    let catalog = Catalog::new(temp.path().join("catalog.sqlite"));
+    catalog.index(&root, IndexOptions::default()).unwrap();
+
+    let mut wav = fs::read(&broken).unwrap();
+    assert_eq!(&wav[36..40], b"data");
+    wav[36..40].copy_from_slice(b"JUNK");
+    fs::write(&broken, wav).unwrap();
+    let mut search = Search {
+        text: "broken".into(),
+        include_missing: true,
+        ..Default::default()
+    };
+    assert_eq!(catalog.search(&search).unwrap().len(), 1);
+    let Err(error) = vasilka_media::PcmSource::open_native(&broken) else {
+        panic!("WAV without a data chunk opened");
+    };
+    assert!(error.to_string().contains("missing data chunk"), "{error}");
+    assert!(catalog.random_asset(&search).unwrap().is_none());
+
+    search.text.clear();
+    assert_eq!(
+        catalog.random_asset(&search).unwrap().unwrap().source,
+        good.canonicalize().unwrap()
+    );
+    assert!(
+        catalog
+            .random_asset_cancellable(&search, &|| true)
+            .unwrap()
+            .is_none()
+    );
+    fs::remove_file(good).unwrap();
+    assert!(catalog.random_asset(&search).unwrap().is_none());
+}
+
+#[test]
+fn discovery_skips_wavs_without_data_and_indexes_digital_silence() {
+    let temp = tempdir().unwrap();
+    let root = temp.path().join("library");
+    fs::create_dir(&root).unwrap();
+    let silence = root.join("silent.wav");
+    wav(&silence, 4000, 16000, 1, |_, _| 0, &[]);
+    let mut missing_data = fs::read(&silence).unwrap();
+    missing_data[36..40].copy_from_slice(b"JUNK");
+    fs::write(root.join("missing-data.wav"), missing_data).unwrap();
+    wav(&root.join("zero-length.wav"), 0, 16000, 1, |_, _| 0, &[]);
+    fs::write(root.join("empty.WAV"), []).unwrap();
+
+    let catalog = Catalog::new(temp.path().join("catalog.sqlite"));
+    let first = catalog.index(&root, IndexOptions::default()).unwrap();
+    assert_eq!(
+        (
+            first.discovered,
+            first.decoded,
+            first.file_hashes,
+            first.failed
+        ),
+        (1, 1, 1, 0)
+    );
+    assert_eq!(first.skipped_empty_wavs, 3);
+    assert_eq!(catalog.diagnostics().unwrap().assets, 1);
+    let rows = catalog.search(&Search::default()).unwrap();
+    assert_eq!(rows[0].filename, "silent.wav");
+    assert_eq!(rows[0].source_frames, Some(4000));
+    let again = catalog.index(&root, IndexOptions::default()).unwrap();
+    assert_eq!(
+        (
+            again.skipped_empty_wavs,
+            again.decoded,
+            again.file_hashes,
+            again.reused
+        ),
+        (3, 0, 0, 1)
+    );
+}
+
+#[test]
+fn refresh_hides_newly_empty_wavs_across_overlapping_libraries_and_restores_repaired_files() {
+    let temp = tempdir().unwrap();
+    let outer = temp.path().join("library");
+    let inner = outer.join("nested");
+    fs::create_dir_all(&inner).unwrap();
+    let file = inner.join("take.wav");
+    tone(&file, 220.0);
+    let catalog = Catalog::new(temp.path().join("catalog.sqlite"));
+    let outer_id = catalog
+        .index(&outer, IndexOptions::default())
+        .unwrap()
+        .library_id
+        .unwrap();
+    let inner_id = catalog
+        .index(&inner, IndexOptions::default())
+        .unwrap()
+        .library_id
+        .unwrap();
+    let row = catalog.search(&Search::default()).unwrap().remove(0);
+    catalog
+        .set_user(row.id, Some(true), None, None, None, None)
+        .unwrap();
+    catalog
+        .set_tag(row.id, "only this file", Some(true))
+        .unwrap();
+
+    wav(&file, 0, 16000, 1, |_, _| 0, &[]);
+    let skipped = catalog.index_file(&file, IndexOptions::default()).unwrap();
+    assert_eq!(
+        (
+            skipped.skipped_empty_wavs,
+            skipped.failed,
+            skipped.marked_missing
+        ),
+        (1, 0, 0)
+    );
+    let favorites = Search {
+        favorite: Some(true),
+        include_missing: true,
+        ..Search::default()
+    };
+    assert!(catalog.search(&favorites).unwrap().is_empty());
+    assert!(
+        catalog
+            .used_vocabulary()
+            .unwrap()
+            .iter()
+            .all(|(id, _, _)| id != "only this file")
+    );
+    assert!(catalog.folders(outer_id, None).unwrap().is_empty());
+    assert!(catalog.folders(inner_id, None).unwrap().is_empty());
+    assert!(file.is_file());
+
+    tone(&file, 330.0);
+    let restored = catalog.index_file(&file, IndexOptions::default()).unwrap();
+    assert_eq!((restored.skipped_empty_wavs, restored.decoded), (0, 1));
+    let recovered = catalog.search(&favorites).unwrap().remove(0);
+    assert_eq!(recovered.id, row.id);
+    assert!(recovered.tags.iter().any(|tag| tag.id == "only this file"));
+    assert_eq!(catalog.folders(outer_id, None).unwrap()[0].asset_count, 1);
+    assert_eq!(catalog.folders(inner_id, None).unwrap()[0].asset_count, 1);
+}
+
+#[test]
+fn older_catalog_hides_previously_reported_empty_wavs_on_migration() {
+    let temp = tempdir().unwrap();
+    let root = temp.path().join("library");
+    fs::create_dir(&root).unwrap();
+    tone(&root.join("old.wav"), 220.0);
+    let catalog = Catalog::new(temp.path().join("catalog.sqlite"));
+    let library = catalog
+        .index(&root, IndexOptions::default())
+        .unwrap()
+        .library_id
+        .unwrap();
+    let connection = Connection::open(catalog.path()).unwrap();
+    connection
+        .execute_batch(
+            "DROP TABLE empty_wave_assets;
+         UPDATE jobs SET state='failed',error='unsupported feature: wav: missing data chunk'
+         WHERE stage='decode';
+         PRAGMA user_version=11;",
+        )
+        .unwrap();
+    drop(connection);
+    catalog.initialize().unwrap();
+
+    assert!(
+        catalog
+            .search(&Search {
+                include_missing: true,
+                ..Search::default()
+            })
+            .unwrap()
+            .is_empty()
+    );
+    assert!(catalog.folders(library, None).unwrap().is_empty());
+    assert_eq!(catalog.diagnostics().unwrap().schema, 12);
 }
 
 #[test]
@@ -720,7 +921,7 @@ fn similar_filters_incomplete_and_never_writes_candidates() {
         |_, _| 0,
         &[],
     );
-    fs::write(root.join("broken.wav"), b"RIFFfile").unwrap();
+    fs::write(root.join("broken.wav"), b"unrecognized audio format").unwrap();
     let catalog = Catalog::new(temp.path().join("catalog.sqlite"));
     let indexed = catalog.index(&root, IndexOptions::default()).unwrap();
     assert_eq!((indexed.decoded, indexed.failed), (4, 1));
@@ -1011,4 +1212,178 @@ fn filename_aliases_backfill_and_follow_future_scans_and_manual_rejections() {
     catalog.set_filename_aliases("kicks", "").unwrap();
     assert_eq!(filtered("kicks").len(), 1);
     assert_eq!(catalog.diagnostics().unwrap().foreign_key_errors, 0);
+}
+
+#[test]
+fn existing_library_gets_fl_tags_and_project_tempo_without_decoding_again() {
+    let temp = tempdir().unwrap();
+    let root = temp.path().join("samples");
+    fs::create_dir(&root).unwrap();
+    tone(&root.join("loop 99bpm.wav"), 120.0);
+    let catalog = Catalog::new(temp.path().join("db.sqlite"));
+    catalog.index(&root, IndexOptions::default()).unwrap();
+    let row = || catalog.search(&Search::default()).unwrap().remove(0);
+    assert!(row().fl_studio.is_none());
+    // Simulate a catalog indexed before automatic FL Studio discovery.
+    Connection::open(catalog.path())
+        .unwrap()
+        .execute("DELETE FROM settings WHERE key LIKE 'fl-projects-v2-%'", [])
+        .unwrap();
+    let file = root.join("Kick session.flp");
+    modern_flp(&file, 143, None);
+    assert_eq!(
+        catalog
+            .refresh_fl_projects(false, &|| false, &|_, _, _| {})
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        catalog
+            .refresh_fl_projects(false, &|| false, &|_, _, _| {})
+            .unwrap(),
+        0
+    );
+    let first = row();
+    assert_eq!(first.bpm, Some(143.0));
+    assert!(first.fl_studio.is_some());
+    assert!(first.tags.iter().any(|tag| tag.label == "FLS"));
+    assert!(
+        first
+            .tags
+            .iter()
+            .any(|tag| tag.id == "kicks" && tag.provenance == "fl-studio")
+    );
+    catalog
+        .set_user(first.id, None, None, None, Some(120.0), None)
+        .unwrap();
+    assert_eq!(row().bpm, Some(120.0));
+    assert_eq!(row().fl_project_bpm, Some(143.0));
+    catalog.set_tag(first.id, "kicks", Some(false)).unwrap();
+    catalog
+        .refresh_fl_projects(true, &|| false, &|_, _, _| {})
+        .unwrap();
+    assert!(!row().tags.iter().any(|tag| tag.id == "kicks"));
+    fs::remove_file(file).unwrap();
+    assert_eq!(
+        catalog
+            .index(&root, IndexOptions::default())
+            .unwrap()
+            .decoded,
+        0
+    );
+    assert!(row().fl_studio.is_none());
+    assert!(
+        row()
+            .tags
+            .iter()
+            .all(|tag| tag.id != "fls" && tag.provenance != "fl-studio")
+    );
+}
+
+#[test]
+fn user_tags_travel_with_case_category_and_aliases_without_local_assignments() {
+    let temp = tempdir().unwrap();
+    let root = temp.path().join("samples");
+    fs::create_dir(&root).unwrap();
+    tone(&root.join("demo.wav"), 120.0);
+    let source = Catalog::new(temp.path().join("source.sqlite"));
+    source.index(&root, IndexOptions::default()).unwrap();
+    let id = source.search(&Search::default()).unwrap()[0].id;
+    source
+        .edit_tags_in_group(&[id], "Beat Box; Ąžuolas, Kicks", "", true)
+        .unwrap();
+    source
+        .edit_tags_in_group(&[id], "Beat Box; LoFi", "", false)
+        .unwrap();
+    let tags = source.tags(id).unwrap();
+    assert!(
+        tags.iter()
+            .any(|t| t.label == "Beat Box" && t.group == "instrument")
+    );
+    assert!(
+        tags.iter()
+            .any(|t| t.label == "LoFi" && t.group == "character")
+    );
+    source
+        .set_filename_aliases("beat box", "beatbox, bb")
+        .unwrap();
+    let file = temp.path().join("user.json");
+    assert_eq!(source.export_user_tags(&file).unwrap(), 3);
+    let json = fs::read_to_string(&file).unwrap();
+    assert!(!json.contains("demo.wav") && !json.contains("FLS") && !json.contains("Kicks"));
+    let target = Catalog::new(temp.path().join("target.sqlite"));
+    target.index(&root, IndexOptions::default()).unwrap();
+    target.define_tag("LOFI", true).unwrap();
+    assert_eq!(target.import_user_tags(&file).unwrap(), (2, 1));
+    assert_eq!(target.import_user_tags(&file).unwrap(), (0, 3));
+    assert_eq!(
+        target.filename_aliases().unwrap()["beat box"],
+        ["bb", "beatbox"]
+    );
+    let id = target.search(&Search::default()).unwrap()[0].id;
+    assert!(
+        !target
+            .tags(id)
+            .unwrap()
+            .iter()
+            .any(|t| t.label == "Beat Box")
+    );
+    target
+        .edit_tags(&[id], "beat box, ąžuolas, lofi", "")
+        .unwrap();
+    let tags = target.tags(id).unwrap();
+    assert!(
+        tags.iter()
+            .any(|t| t.label == "Beat Box" && t.group == "instrument")
+    );
+    assert!(
+        tags.iter()
+            .any(|t| t.label == "Ąžuolas" && t.group == "instrument")
+    );
+    assert!(
+        tags.iter()
+            .any(|t| t.label == "LOFI" && t.group == "instrument")
+    );
+}
+
+#[test]
+fn settings_wait_for_a_busy_catalog_writer() {
+    let temp = tempdir().unwrap();
+    let db = Catalog::new(temp.path().join("settings.sqlite"));
+    db.initialize().unwrap();
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(db.path().with_added_extension("writer.lock"))
+        .unwrap();
+    lock.try_lock().unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        drop(lock);
+    });
+    let value = serde_json::json!({"analysis_workers":2});
+    db.set_setting("test", 1, &value).unwrap();
+    release.join().unwrap();
+    assert_eq!(db.setting("test").unwrap(), Some((1, value)));
+}
+
+#[test]
+fn rebuilding_a_waveform_allows_workspace_saves_during_decode() {
+    let temp = tempdir().unwrap();
+    let root = temp.path().join("samples");
+    fs::create_dir(&root).unwrap();
+    tone(&root.join("preview.wav"), 220.0);
+    let db = Catalog::new(temp.path().join("test.sqlite"));
+    db.index(&root, IndexOptions::default()).unwrap();
+    let id = db.search(&Search::default()).unwrap()[0].id;
+    let saved = std::cell::Cell::new(false);
+    db.rebuild_peaks(id, 1024 * 1024, &|| {
+        if !saved.replace(true) {
+            db.set_setting("test", 1, &serde_json::json!(true)).unwrap();
+        }
+        false
+    })
+    .unwrap();
+    assert!(saved.get());
+    assert_eq!(db.peak_tile(id, 0, 0, 1).unwrap().bins.len(), 1);
 }

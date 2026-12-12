@@ -10,6 +10,7 @@ mod icons;
 mod layout;
 mod native_drag;
 mod projects;
+mod recognition;
 mod shortcuts;
 mod similar;
 mod timeline;

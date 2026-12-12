@@ -10,16 +10,16 @@ use crate::{
     projects::Projects,
 };
 use eframe::egui::{self, Color32, RichText};
-use vasilka_catalog::{AssetRow, FolderRow, ProjectChange};
+use vasilka_catalog::{AssetRow, FolderRow, IndexOptions, ProjectChange};
 
 use crate::{
     audio::{self, Audio, Command, State},
     catalog::{
-        Browse, Event, Filters, PAGE, Read, Recognition, Scan, Tree, WaveRequest, Workers,
-        Workspace, Write,
+        Browse, Event, Filters, PAGE, RandomSample, RandomSource, Read, Recognition, Scan, Tree,
+        WaveRequest, Workers, Workspace, Write,
     },
     explore::{Explore, Folder},
-    icons::Icon,
+    icons::{Icon, Rail},
     layout,
     similar::{ASPECTS, RankedMatch, Similar, Source},
     timeline::{self, Timeline},
@@ -65,8 +65,33 @@ enum SampleModal {
     Rename(i64, String),
     Trash(i64, String, PathBuf),
     Properties(i64, String, f64, f64),
-    EditTags(Vec<i64>, TagEdit),
+    EditTags(Vec<i64>, TagEdit, bool),
     FlProjectInfo(Box<AssetRow>),
+}
+
+impl SampleModal {
+    fn tags(row: &AssetRow, ids: Vec<i64>) -> Self {
+        let edit = if ids.as_slice() == [row.id] {
+            let mut seen = std::collections::BTreeSet::new();
+            let original = row
+                .tags
+                .iter()
+                .filter(|tag| seen.insert(&tag.id))
+                .map(|tag| tag.label.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            TagEdit::Single {
+                edited: original.clone(),
+                original,
+            }
+        } else {
+            TagEdit::Batch {
+                added: String::new(),
+                removed: String::new(),
+            }
+        };
+        Self::EditTags(ids, edit, false)
+    }
 }
 
 enum TagEdit {
@@ -97,7 +122,6 @@ pub struct App {
     peak: f32,
     last_audible: u64,
     random_history: Vec<AssetRow>,
-    random_request: u64,
     next_skip: bool,
     open_after_edit: Option<OpenSource>,
     save_before_open: bool,
@@ -109,9 +133,7 @@ pub struct App {
     list_scroll_row: Option<usize>,
     explore_scroll_row: Option<usize>,
     show_similarity_aspects: bool,
-    ranked_pick: u64,
-    ranked_autoplay: bool,
-    ranked_random: bool,
+    recognition: crate::recognition::Panel,
     prefs: Workspace,
     ready: bool,
     rows: Vec<AssetRow>,
@@ -180,7 +202,6 @@ impl App {
             peak: 0.0,
             last_audible: 0,
             random_history: Vec::new(),
-            random_request: 0,
             next_skip: false,
             open_after_edit: None,
             save_before_open: false,
@@ -192,9 +213,7 @@ impl App {
             list_scroll_row: None,
             explore_scroll_row: None,
             show_similarity_aspects: false,
-            ranked_pick: 0,
-            ranked_autoplay: false,
-            ranked_random: false,
+            recognition: Default::default(),
             prefs: Workspace::default(),
             ready: false,
             rows: Vec::new(),
@@ -237,11 +256,16 @@ impl App {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
+        if self.recognition.poll(&mut self.prefs) {
+            self.mark_dirty(ctx);
+            self.schedule_query(ctx, Duration::ZERO);
+        }
         while let Ok(event) = self.workers.events.try_recv() {
             match event {
                 Event::Ready(Ok(ready)) => {
                     let (prefs, tree) = *ready;
                     self.prefs = prefs;
+                    self.recognition.start(&self.prefs, &self.db, ctx);
                     self.prefs.appearance.apply(ctx);
                     self.editor.restore(&self.prefs.editor);
                     self.editor.refresh_recovery();
@@ -389,28 +413,23 @@ impl App {
                         Err(error) => self.timeline.error = Some(error.to_string()),
                     }
                 }
-                Event::Asset(token, result)
-                    if self.similar.source.is_some() && self.ranked_pick == token =>
+                Event::Random(token, result)
+                    if self.workers.random_generation.load(Relaxed) == token =>
                 {
                     match result {
-                        Ok(Some(asset)) if self.ranked_random => self.play_random(*asset, ctx),
-                        Ok(Some(asset)) => self.select(*asset, self.ranked_autoplay, ctx),
-                        Ok(None) => {
-                            self.problem =
-                                Some("This result is no longer available. Refresh Similar.".into())
+                        Ok(Some(RandomSample::Catalog(asset))) if !self.explore.open => {
+                            self.play_random(*asset, ctx);
                         }
-                        Err(error) => self.problem = Some(error.to_string()),
-                    }
-                }
-                Event::Random(token, query, result)
-                    if self.random_request == token
-                        && self.workers.browse_generation.load(Relaxed) == query
-                        && !self.explore.open
-                        && self.similar.source.is_none() =>
-                {
-                    match result {
-                        Ok(Some(asset)) => self.play_random(*asset, ctx),
-                        Ok(None) => self.notice = "No samples match the current filters".into(),
+                        Ok(Some(RandomSample::Explore(path))) if self.explore.open => {
+                            self.problem = None;
+                            self.next_skip = true;
+                            self.select_explore(path, true);
+                            self.next_skip = false;
+                        }
+                        Ok(Some(_)) => {}
+                        Ok(None) => {
+                            self.notice = "No playable samples match the current filters".into()
+                        }
                         Err(error) => self.problem = Some(error.to_string()),
                     }
                 }
@@ -459,7 +478,7 @@ impl App {
             match result {
                 EditUpdate::Loaded(wave, region) => {
                     if region {
-                        self.stop();
+                        self.stop_and_release_preview();
                         self.timeline.cursor = 0;
                         self.timeline.selection = Some((0, wave.frames));
                         self.timeline.view = None;
@@ -472,7 +491,7 @@ impl App {
                     }
                 }
                 EditUpdate::Wave(wave, changed_time) => {
-                    self.stop();
+                    self.stop_and_release_preview();
                     self.timeline.pending = false;
                     self.timeline.error = None;
                     if changed_time {
@@ -563,7 +582,7 @@ impl App {
                         format!("{count} recoverable draft(s) · File → Recover working draft");
                 }
                 EditUpdate::Recovered(source, wave, selection, cursor, original_changed) => {
-                    self.stop();
+                    self.stop_and_release_preview();
                     self.explore.open = false;
                     self.selected = self.rows.iter().find(|row| row.source == source).cloned();
                     self.prefs.selection =
@@ -628,9 +647,6 @@ impl App {
                     }
                     if matches!(state, State::Idle | State::Ended | State::Failed(_)) {
                         self.audition_looping = false;
-                        if matches!(state, State::Failed(_)) {
-                            self.release_preview();
-                        }
                     }
                     if let State::Failed(error) = &state {
                         self.problem = Some(error.clone());
@@ -673,11 +689,11 @@ impl App {
     }
 
     fn schedule_query(&mut self, ctx: &egui::Context, wait: Duration) {
+        self.cancel_random();
         if self.prefs.filters.favorite != Some(true) || self.prefs.filters.library.is_some() {
             self.prefs.favorites_view = false;
         }
         self.similar.invalidate();
-        self.ranked_pick += 1;
         self.workers.browse_generation.fetch_add(1, Relaxed);
         self.query_at = Some(Instant::now() + wait);
         self.pending_query = true;
@@ -696,12 +712,12 @@ impl App {
         self.pending_query = self
             .workers
             .read
-            .send(Read::Browse(Browse {
+            .send(Read::Browse(Box::new(Browse {
                 filters: self.prefs.filters.clone(),
                 after,
                 generation,
                 restore: self.restore.then(|| self.prefs.selection.clone()).flatten(),
-            }))
+            })))
             .is_ok();
         if self.prefs.selection.is_none() {
             self.restore = false;
@@ -721,10 +737,10 @@ impl App {
     }
 
     fn clear_similarity(&mut self) {
+        self.cancel_random();
         self.similar.clear();
         self.similar_source = None;
         self.list_scroll_top = true;
-        self.ranked_pick += 1;
         self.mark_anchor = None;
     }
 
@@ -905,6 +921,7 @@ impl App {
     }
 
     fn select(&mut self, asset: AssetRow, play: bool, ctx: &egui::Context) {
+        self.cancel_random();
         if self.project_source.is_some()
             || self.selected.as_ref().is_none_or(|current| {
                 current.id != asset.id
@@ -969,8 +986,13 @@ impl App {
         }
     }
 
-    fn stop(&mut self) {
+    fn stop_and_release_preview(&mut self) {
         self.release_preview();
+        self.stop();
+    }
+
+    fn stop(&mut self) {
+        self.cancel_random();
         self.stop_audition();
     }
 
@@ -1008,6 +1030,7 @@ impl App {
     }
 
     fn play_request(&mut self, mut request: vasilka_engine::worker::Request) {
+        self.cancel_random();
         self.playback_timeline_mut().resume_follow();
         if self.editor.path() == Some(request.file.as_path()) {
             self.editor.adjust_loop_audition(&mut request);
@@ -1061,6 +1084,7 @@ impl App {
                 .write
                 .send(Write::Index(Scan {
                     roots,
+                    workers: self.prefs.analysis_workers,
                     preferred: self.selected.as_ref().map(|asset| asset.source.clone()),
                     force,
                     clap: self.prefs.clap(),
@@ -1610,6 +1634,7 @@ impl App {
     }
 
     fn select_explore(&mut self, path: PathBuf, play: bool) {
+        self.cancel_random();
         if self.explore.selected.as_ref() != Some(&path) {
             if self.protect_edit(OpenSource::Explore(path.clone(), play)) {
                 return;
@@ -1703,6 +1728,7 @@ impl App {
                 });
         }
         if let Some(folder) = selected {
+            self.cancel_random();
             self.explore.folder = folder;
             self.explore.filter();
         }
@@ -1720,6 +1746,7 @@ impl App {
                 )
                 .changed()
             {
+                self.cancel_random();
                 self.explore.filter();
             }
             if Icon::Clear
@@ -1884,43 +1911,51 @@ impl App {
 
     fn navigation(&mut self, ctx: &egui::Context) {
         let expanded = self.prefs.navigation_expanded;
+        let (icon, label) = if expanded {
+            (Icon::Collapse, "Collapse view")
+        } else {
+            (Icon::Expand, "Expand view")
+        };
+        const ASPECTS_LABEL: &str = "Similarity aspects";
+        const SETTINGS_LABEL: &str = "Preferences";
+        let browsing = !self.explore.open && !self.show_comparison();
+        let libraries = browsing && !self.prefs.show_projects && self.prefs.show_libraries;
+        let items = [
+            (Icon::Libraries, "Libraries", libraries),
+            (
+                Icon::Projects,
+                "Projects",
+                browsing && self.prefs.show_projects,
+            ),
+            (Icon::Tags, "Tags", browsing && self.prefs.show_tags),
+        ];
+        let labels = items
+            .iter()
+            .map(|item| item.1)
+            .chain([label, ASPECTS_LABEL, SETTINGS_LABEL]);
         egui::SidePanel::left("navigation")
-            .exact_width(if expanded { 148.0 } else { 55.0 })
+            .exact_width(Rail::Navigation.width(ctx, expanded, labels))
             .resizable(false)
             .show_separator_line(true)
             .frame(egui::Frame::new().fill(ctx.style().visuals.panel_fill))
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.add_space(3.0);
-                let (icon, label) = if expanded {
-                    (Icon::Collapse, "Collapse view")
-                } else {
-                    (Icon::Expand, "Expand view")
-                };
                 if icon.navigation(ui, label, expanded, false).clicked() {
                     self.prefs.navigation_expanded = !expanded;
                     self.mark_dirty(ctx);
                 }
                 ui.add_space(9.0);
 
-                let browsing = !self.explore.open && !self.show_comparison();
-                let libraries = browsing
-                    && !self.prefs.show_projects
-                    && !self.prefs.show_tags
-                    && self.prefs.show_libraries;
-                let items = [
-                    (Icon::Libraries, "Libraries", libraries),
-                    (
-                        Icon::Projects,
-                        "Projects",
-                        browsing && self.prefs.show_projects,
-                    ),
-                    (Icon::Tags, "Tags", browsing && self.prefs.show_tags),
-                ];
                 for (icon, label, active) in items {
                     if !ui
                         .add_enabled_ui(!self.explore.open || !self.editor.dirty(), |ui| {
-                            icon.navigation(ui, label, expanded, active)
+                            let response = icon.navigation(ui, label, expanded, active);
+                            if matches!(icon, Icon::Tags) && libraries && !active {
+                                response.on_hover_text("Shift+click to show Tags below Libraries")
+                            } else {
+                                response
+                            }
                         })
                         .inner
                         .clicked()
@@ -1938,13 +1973,17 @@ impl App {
                         Icon::Libraries => {
                             self.prefs.show_libraries = !active;
                             self.prefs.show_projects = false;
-                            self.prefs.show_tags = false;
+                            if !active {
+                                self.prefs.show_tags = false;
+                            }
                         }
                         Icon::Projects => {
                             self.prefs.show_projects = !active;
                             self.prefs.show_tags = false;
                         }
                         Icon::Tags => {
+                            self.prefs.show_libraries =
+                                libraries && (active || ui.input(|i| i.modifiers.shift));
                             self.prefs.show_tags = !active;
                             self.prefs.show_projects = false;
                         }
@@ -1953,7 +1992,7 @@ impl App {
                     self.mark_dirty(ctx);
                 }
                 if Icon::Aspects
-                    .navigation(ui, "Similarity aspects", expanded, self.show_comparison())
+                    .navigation(ui, ASPECTS_LABEL, expanded, self.show_comparison())
                     .clicked()
                 {
                     self.show_similarity_aspects = !self.show_similarity_aspects;
@@ -1961,7 +2000,7 @@ impl App {
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
                     ui.add_space(4.0);
                     if Icon::Settings
-                        .navigation(ui, "Preferences", expanded, self.audio_options)
+                        .navigation(ui, SETTINGS_LABEL, expanded, self.audio_options)
                         .clicked()
                     {
                         self.audio_options = !self.audio_options;
@@ -2030,6 +2069,33 @@ impl App {
                     self.indexing = self.workers.write.send(Write::ImportPython(path)).is_ok();
                     self.notice = "Importing Python catalog…".into();
                     ui.close();
+                }
+                if ui
+                    .button("Export user tags…")
+                    .on_hover_text("Save user tag names, groups and filename aliases")
+                    .clicked()
+                {
+                    ui.close();
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Vasilka tags", &["json"])
+                        .set_file_name("vasilka-tags.json")
+                        .save_file()
+                    {
+                        let _ = self.workers.write.send(Write::ExportTags(path));
+                    }
+                }
+                if ui
+                    .button("Import user tags…")
+                    .on_hover_text("Add new tag definitions and keep existing ones")
+                    .clicked()
+                {
+                    ui.close();
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Vasilka tags", &["json"])
+                        .pick_file()
+                    {
+                        let _ = self.workers.write.send(Write::ImportTags(path));
+                    }
                 }
                 ui.menu_button("Recover working draft", |ui| {
                     if self.editor.recovery_choices.is_empty() {
@@ -2338,6 +2404,7 @@ impl App {
                 self.clear_filters(ctx);
             }
         });
+        self.active_filters(ui, ctx);
         if self.show_filters {
             self.filters(ui, ctx);
         }
@@ -2389,6 +2456,100 @@ impl App {
             return true;
         }
         false
+    }
+
+    fn active_filters(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let f = &mut self.prefs.filters;
+        let tree = self.tree.as_ref();
+        let search = f.search(0);
+        if f.library.is_none()
+            && f.folder.is_none()
+            && f.class.is_none()
+            && f.favorite.is_none()
+            && !f.hidden
+            && !f.missing
+            && f.ranges.is_empty()
+            && search.tag_groups.is_empty()
+            && search.reject_tags.is_empty()
+        {
+            return;
+        }
+        let before = f.clone();
+        egui::ScrollArea::vertical()
+            .id_salt("active-filters")
+            .max_height(72.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 3.0);
+                    let chip = |ui: &mut egui::Ui, text: &str| {
+                        ui.add(egui::Button::new(format!("×  {text}")).truncate())
+                            .on_hover_text(format!("Remove filter · {text}"))
+                            .clicked()
+                    };
+                    if let Some(id) = f.library {
+                        let name = tree
+                            .and_then(|tree| tree.libraries.iter().find(|l| l.id == id))
+                            .map_or("Library", |l| l.name.as_str());
+                        if chip(ui, name) {
+                            f.library = None;
+                            f.folder = None;
+                        }
+                    }
+                    if let Some(folder) = &f.folder
+                        && chip(ui, &folder.display().to_string())
+                    {
+                        f.folder = None;
+                    }
+                    for (id, exclude) in search
+                        .tag_groups
+                        .iter()
+                        .flatten()
+                        .map(|s| (s, false))
+                        .chain(search.reject_tags.iter().map(|s| (s, true)))
+                    {
+                        let label = tree
+                            .and_then(|tree| tree.tags.iter().find(|(key, _, _)| key == id))
+                            .map_or(id.as_str(), |(_, label, _)| label);
+                        if chip(
+                            ui,
+                            &format!("{}{label}", if exclude { "Exclude · " } else { "" }),
+                        ) {
+                            f.remove_tag_filter(id);
+                        }
+                    }
+                    if let Some(class) = &f.class
+                        && chip(ui, class)
+                    {
+                        f.class = None;
+                    }
+                    if let Some(fav) = f.favorite
+                        && chip(
+                            ui,
+                            if fav {
+                                "Favorites"
+                            } else {
+                                "Exclude favorites"
+                            },
+                        )
+                    {
+                        f.favorite = None;
+                        f.missing = false;
+                    }
+                    if f.hidden && chip(ui, "Include hidden") {
+                        f.hidden = false;
+                    }
+                    if f.missing && chip(ui, "Include missing") {
+                        f.missing = false;
+                    }
+                    f.ranges.retain(|name, (low, high)| {
+                        !chip(ui, &format!("{name}  {} – {}", value(*low), value(*high)))
+                    });
+                });
+            });
+        if before != *f {
+            self.changed(ctx);
+        }
     }
 
     fn filters(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -2620,6 +2781,13 @@ impl App {
         let edit_markers = self.edit_tools_visible() && self.editor.can_edit_markers();
         let timeline = self.preview_timeline.as_mut().unwrap_or(&mut self.timeline);
         timeline.edit_markers = edit_markers;
+        timeline.catalog_sample =
+            !self.explore.open && self.project_source.is_none() && self.selected.is_some();
+        timeline.has_fl_project = timeline.catalog_sample
+            && self
+                .selected
+                .as_ref()
+                .is_some_and(|row| row.fl_studio.is_some());
         let action = timeline.show(
             ui,
             rate,
@@ -2638,6 +2806,16 @@ impl App {
             self.play();
         }
         match action {
+            timeline::Action::EditTags => {
+                if let Some(row) = &self.selected {
+                    self.sample_modal = Some(SampleModal::tags(row, vec![row.id]));
+                }
+            }
+            timeline::Action::FlProjectInfo => {
+                if let Some(row) = &self.selected {
+                    self.sample_modal = Some(SampleModal::FlProjectInfo(Box::new(row.clone())));
+                }
+            }
             timeline::Action::Zoom => self.refresh_wave(),
             timeline::Action::MoveCue(id, frame) => self.editor.move_cue(id, frame),
             timeline::Action::RenameCue(id) => self.editor.rename_cue(id),
@@ -2664,8 +2842,13 @@ impl App {
     }
 
     fn edit_rail(&mut self, ctx: &egui::Context) {
+        let expanded = self.prefs.edit_rail_expanded;
+        let labels = Tab::ALL
+            .into_iter()
+            .map(|tab| tab.control().1)
+            .chain(["Reset all edits"]);
         egui::SidePanel::right("edit-rail")
-            .exact_width(55.0)
+            .exact_width(Rail::Edit.width(ctx, expanded, labels))
             .resizable(false)
             .show_separator_line(true)
             .frame(egui::Frame::new().fill(ctx.style().visuals.panel_fill))
@@ -2673,31 +2856,21 @@ impl App {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.add_space(3.0);
                 let enabled = self.ready && self.active_path().is_some();
-                let (icon, label) = if self.edit_tools_open {
-                    (Icon::CollapseTools, "Collapse edit tools")
+                let (icon, label) = if expanded {
+                    (Icon::CollapseTools, "Hide tool names")
                 } else {
-                    (Icon::ExpandTools, "Expand edit tools")
+                    (Icon::ExpandTools, "Show tool names")
                 };
-                if ui
-                    .add_enabled_ui(enabled || self.edit_tools_open, |ui| {
-                        icon.navigation(ui, label, false, false)
-                    })
-                    .inner
-                    .on_disabled_hover_text("Select a sample to edit")
-                    .clicked()
-                {
-                    if self.edit_tools_open {
-                        self.edit_tools_open = false;
-                    } else {
-                        self.open_edit_tools(ctx, self.editor.tab());
-                    }
+                if icon.edit_tool(ui, label, expanded, false).clicked() {
+                    self.prefs.edit_rail_expanded = !expanded;
+                    self.mark_dirty(ctx);
                 }
                 ui.add_space(9.0);
                 ui.add_enabled_ui(enabled, |ui| {
                     for tab in Tab::ALL {
                         let (icon, label) = tab.control();
                         let selected = self.edit_tools_open && self.editor.tab() == tab;
-                        if icon.navigation(ui, label, false, selected).clicked() {
+                        if icon.edit_tool(ui, label, expanded, selected).clicked() {
                             if selected {
                                 self.edit_tools_open = false;
                             } else {
@@ -2707,7 +2880,7 @@ impl App {
                     }
                     if ui
                         .add_enabled_ui(self.editor.active() && !self.editor.busy, |ui| {
-                            Icon::Reset.navigation(ui, "Reset all edits", false, false)
+                            Icon::Reset.edit_tool(ui, "Reset all edits", expanded, false)
                         })
                         .inner
                         .clicked()
@@ -2742,6 +2915,10 @@ impl App {
                                     ui,
                                     self.timeline.selection,
                                     self.timeline.cursor,
+                                    matches!(
+                                        self.audition,
+                                        State::Loading | State::Playing(_) | State::Paused(_)
+                                    ),
                                     toolbar,
                                 )
                             })
@@ -2773,7 +2950,7 @@ impl App {
             self.mark_dirty(ctx);
         }
         if self.editor.select_tab(tab) {
-            self.stop();
+            self.stop_and_release_preview();
             self.refresh_spectrum();
         }
         if !self.editor.active()
@@ -2789,8 +2966,11 @@ impl App {
             self.timeline.selection = Some((start, end));
             self.timeline.cursor = start;
         }
-        if actions.stop {
+        if actions.stop_playback {
             self.stop();
+        }
+        if actions.stop {
+            self.stop_and_release_preview();
             self.refresh_spectrum();
         }
         if actions.play_preview {
@@ -2913,16 +3093,7 @@ impl App {
             });
         }
         let viewport_width = ui.available_width();
-        egui::ScrollArea::horizontal()
-            .id_salt("sample-table")
-            .auto_shrink([false, false])
-            .scroll_source(egui::scroll_area::ScrollSource {
-                drag: false,
-                ..egui::scroll_area::ScrollSource::ALL
-            })
-            .show(ui, |ui| {
-                self.list_table(ui, ctx, count, similar, viewport_width)
-            });
+        self.list_table(ui, ctx, count, similar, viewport_width);
     }
 
     fn list_table(
@@ -2954,48 +3125,13 @@ impl App {
         if !columns.iter().any(|(name, _)| name == "Sample") {
             columns.insert(0, ("Sample".into(), 0.35));
         }
-        let default_grid = (viewport_width - 14.0).max(0.0);
-        let graphs = (default_grid * 0.23).clamp(104.0, 174.0);
-        let compact = default_grid < 450.0;
+        let grid_width = (viewport_width - 14.0).max(0.0);
+        let compact = grid_width < 450.0;
         let favorite_width = if compact { 25.0 } else { 28.0 };
         let mark_width = if compact { 25.0 } else { 34.0 };
-        let class_width = if columns.iter().any(|(name, _)| name == "Class") {
-            if compact { 39.0 } else { 53.0 }
-        } else {
-            0.0
-        };
-        let width = (default_grid - favorite_width - mark_width - class_width - graphs).max(0.0);
-        let minimum = |name: &str| match name {
-            "Class" => 0.0,
-            "Sample" => 106.0,
-            "Tags" => 48.0,
-            "Location" | "FL Project" | "FL Track" => 80.0,
-            _ => 62.0,
-        };
-        let minimum_total = columns.iter().map(|(name, _)| minimum(name)).sum::<f32>();
-        let minimum_scale = (width / minimum_total).min(1.0);
-        let flexible = (width - minimum_total).max(0.0);
-        let total = columns
-            .iter()
-            .filter(|(name, _)| name != "Class")
-            .map(|(_, width)| width.max(0.032))
-            .sum::<f32>()
-            .max(0.032);
-        let widths: Vec<_> = columns
-            .iter()
-            .map(|(name, fraction)| {
-                if let Some(width) = self.prefs.column_widths.get(name) {
-                    width.clamp(24.0, 1600.0)
-                } else if name == "Class" {
-                    class_width
-                } else {
-                    minimum(name) * minimum_scale + flexible * fraction.max(0.032) / total
-                }
-            })
-            .collect();
-        let columns_width = favorite_width + mark_width + widths.iter().sum::<f32>() + graphs;
-        let grid_width = columns_width.max(default_grid);
-        ui.set_width(grid_width + 14.0);
+        let graphs = (grid_width * 0.21).clamp(58.0, 174.0);
+        let column_space = (grid_width - favorite_width - mark_width - graphs).max(0.0);
+        let widths = fit_columns(&columns, &self.prefs.column_widths, column_space);
         let mut reorder = None;
         let header = ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
@@ -3072,7 +3208,7 @@ impl App {
                     } else {
                         name.clone()
                     };
-                    let grip_width = width.min(12.0);
+                    let grip_width = (width * 0.22).min(10.0);
                     let head = layout::table_cell(
                         ui,
                         [*width - grip_width, 26.0],
@@ -3093,9 +3229,9 @@ impl App {
                     }
                     head.context_menu(|ui| {
                         if self.prefs.column_widths.contains_key(name)
-                            && ui.button("Reset column width").clicked()
+                            && ui.button("Reset column widths").clicked()
                         {
-                            self.prefs.column_widths.remove(name);
+                            self.prefs.column_widths.clear();
                             style_changed = true;
                             ui.close();
                         }
@@ -3147,7 +3283,22 @@ impl App {
                         },
                     );
                     if let Some(resized) = column_drag_width(ui, &grip, *width) {
-                        self.prefs.column_widths.insert(name.clone(), resized);
+                        if columns.len() > 1 {
+                            let min = (column_space / columns.len() as f32 * 0.5).min(24.0);
+                            let resized = resized.clamp(
+                                min,
+                                (column_space - min * (columns.len() - 1) as f32).max(min),
+                            );
+                            let free = (column_space - *width).max(0.01);
+                            for ((column, _), current) in columns.iter().zip(&widths) {
+                                let target = if column == name {
+                                    resized
+                                } else {
+                                    current * (column_space - resized) / free
+                                };
+                                self.prefs.column_widths.insert(column.clone(), target);
+                            }
+                        }
                         style_changed = true;
                     }
                 });
@@ -3507,27 +3658,7 @@ impl App {
                                 }
                                 ui.separator();
                                 if ui.button("Edit tags").clicked() {
-                                    let ids = ids();
-                                    let edit = if ids.as_slice() == [row.id] {
-                                        let mut seen = std::collections::BTreeSet::new();
-                                        let original = row
-                                            .tags
-                                            .iter()
-                                            .filter(|tag| seen.insert(&tag.id))
-                                            .map(|tag| tag.label.as_str())
-                                            .collect::<Vec<_>>()
-                                            .join(", ");
-                                        TagEdit::Single {
-                                            edited: original.clone(),
-                                            original,
-                                        }
-                                    } else {
-                                        TagEdit::Batch {
-                                            added: String::new(),
-                                            removed: String::new(),
-                                        }
-                                    };
-                                    modal = Some(SampleModal::EditTags(ids, edit));
+                                    modal = Some(SampleModal::tags(row, ids()));
                                     ui.close();
                                 }
                             });
@@ -3566,9 +3697,6 @@ impl App {
             self.problem = Some(error.to_string());
         }
         if let Some((row, play)) = clicked {
-            if similar {
-                self.ranked_pick += 1;
-            }
             self.favorite_reveal_at = None;
             if play {
                 self.play_whole(row, ctx);
@@ -3609,17 +3737,6 @@ impl App {
         {
             self.dispatch_query(last.id);
         }
-    }
-
-    fn request_ranked(&mut self, id: i64, auto_play: bool) {
-        self.ranked_pick += 1;
-        self.ranked_autoplay = auto_play;
-        self.ranked_random = false;
-        let _ = self.workers.read.send(Read::Asset(
-            self.ranked_pick,
-            id,
-            self.prefs.filters.clone(),
-        ));
     }
 
     fn batch_dialog(&mut self, ctx: &egui::Context) {
@@ -3705,6 +3822,11 @@ impl App {
                 ui.heading("FL Studio project info");
                 ui.strong(&row.filename);
                 if let Some(info) = &row.fl_studio {
+                    if let Some(bpm) = row.fl_project_bpm {
+                        ui.label(format!("Project tempo · {bpm} BPM"));
+                    } else {
+                        ui.weak("Project tempo could not be determined.");
+                    }
                     if info.projects.is_empty() {
                         ui.label("The project name could not be determined.");
                     }
@@ -3766,7 +3888,7 @@ impl App {
                     }
                     "Save"
                 }
-                SampleModal::EditTags(ids, edit) => {
+                SampleModal::EditTags(ids, edit, instrument) => {
                     ui.heading("Edit tags");
                     ui.label("Separate tags with commas or semicolons. Spaces stay inside a tag.");
                     match edit {
@@ -3785,6 +3907,12 @@ impl App {
                             ui.add(egui::TextEdit::singleline(removed).desired_width(360.0));
                         }
                     }
+                    ui.horizontal(|ui| {
+                        ui.label("New tags");
+                        ui.selectable_value(instrument, false, "Character / timbre");
+                        ui.selectable_value(instrument, true, "Sample type");
+                    });
+                    ui.weak("Existing tags keep their category.");
                     "Save"
                 }
                 SampleModal::FlProjectInfo(_) => unreachable!(),
@@ -3798,12 +3926,17 @@ impl App {
                     let command = match &action {
                         SampleModal::Rename(id, name) => Write::Rename(*id, name.clone()),
                         SampleModal::Trash(id, _, path) => Write::Trash(*id, path.clone()),
-                        SampleModal::EditTags(ids, edit) => {
+                        SampleModal::EditTags(ids, edit, instrument) => {
                             let (added, removed) = match edit {
                                 TagEdit::Single { edited, original } => (edited, original),
                                 TagEdit::Batch { added, removed } => (added, removed),
                             };
-                            Write::EditTags(ids.clone(), added.clone(), removed.clone())
+                            Write::EditTags(
+                                ids.clone(),
+                                added.clone(),
+                                removed.clone(),
+                                *instrument,
+                            )
                         }
                         SampleModal::Properties(id, class, bpm, midi) => Write::User(
                             *id,
@@ -3829,7 +3962,7 @@ impl App {
         let Some(source) = self.similar.source.as_ref() else {
             return;
         };
-        self.ranked_pick += 1;
+        self.cancel_random();
         let path = source.path.clone();
         let range = source.range;
         if self.editor.path() == Some(path.as_path()) || self.active_path() == Some(path.as_path())
@@ -3875,7 +4008,7 @@ impl App {
             range,
             asset_id: None,
         });
-        self.ranked_pick += 1;
+        self.cancel_random();
         self.similar.request(
             &self.prefs.filters,
             self.prefs.similar_weights,
@@ -3884,6 +4017,7 @@ impl App {
     }
 
     fn begin_similar(&mut self, asset: AssetRow, range: Option<(u64, u64)>) {
+        self.cancel_random();
         self.similar.results = None;
         self.similar_ascending = false;
         self.list_scroll_top = true;
@@ -3905,7 +4039,6 @@ impl App {
             asset_id: Some(asset.id),
         });
         self.similar_source = Some(asset);
-        self.ranked_pick += 1;
         self.similar.request(
             &self.prefs.filters,
             self.prefs.similar_weights,
@@ -3913,45 +4046,60 @@ impl App {
         );
     }
 
+    fn cancel_random(&self) {
+        self.workers.random_generation.fetch_add(1, Relaxed);
+    }
+
     fn random(&mut self) {
         let seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        if self.explore.open {
+        let source = if self.explore.open {
             let count = self.explore.visible.len();
-            if count > 0
-                && let Some(entry) = self.explore.get((seed % count as u128) as usize)
-            {
-                self.next_skip = true;
-                self.select_explore(entry.path.clone(), true);
-                self.next_skip = false;
+            if count == 0 {
+                return;
             }
+            let start = (seed % count as u128) as usize;
+            let paths = (start..count)
+                .chain(0..start)
+                .filter_map(|index| self.explore.get(index).map(|entry| entry.path.clone()))
+                .collect();
+            RandomSource::Explore(paths)
         } else if self.similar.source.is_some() {
-            if let Some(results) = &self.similar.results {
-                let weight = |rank: usize| (rank as f64 + 1.0).powf(-0.7);
-                let sum: f64 = (0..results.rows.len()).map(weight).sum();
-                let mut draw = (seed % (1 << 32)) as f64 / f64::from(u32::MAX) * sum;
-                let id = results.rows.iter().enumerate().find_map(|(rank, row)| {
+            let Some(results) = &self.similar.results else {
+                return;
+            };
+            let weight = |rank: usize| (rank as f64 + 1.0).powf(-0.7);
+            let sum: f64 = (0..results.rows.len()).map(weight).sum();
+            let mut draw = (seed % (1 << 32)) as f64 / f64::from(u32::MAX) * sum;
+            let start = results
+                .rows
+                .iter()
+                .enumerate()
+                .find_map(|(rank, _)| {
                     draw -= weight(rank);
-                    (draw <= 0.0).then_some(row.id)
-                });
-                if let Some(id) = id.or_else(|| results.rows.last().map(|row| row.id)) {
-                    self.request_ranked(id, true);
-                    self.ranked_random = true;
-                }
-            }
+                    (draw <= 0.0).then_some(rank)
+                })
+                .unwrap_or_else(|| results.rows.len().saturating_sub(1));
+            let (before, after) = results.rows.split_at(start);
+            let ids = after.iter().chain(before).map(|row| row.id).collect();
+            RandomSource::Similar(self.prefs.filters.clone(), ids)
+        } else if self.ready {
+            RandomSource::Catalog(self.prefs.filters.clone())
         } else {
-            self.random_request = self.random_request.wrapping_add(1);
-            let _ = self.workers.read.send(Read::Random(
-                self.random_request,
-                self.workers.browse_generation.load(Relaxed),
-                self.prefs.filters.clone(),
-            ));
-        }
+            return;
+        };
+        let generation = self
+            .workers
+            .random_generation
+            .fetch_add(1, Relaxed)
+            .wrapping_add(1);
+        let _ = self.workers.random.send((generation, source));
     }
 
     fn play_random(&mut self, row: AssetRow, ctx: &egui::Context) {
+        self.problem = None;
         self.random_history.retain(|recent| recent.id != row.id);
         self.random_history.push(row.clone());
         if self.random_history.len() > 5 {
@@ -3964,47 +4112,49 @@ impl App {
 
     fn recognition_options(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.collapsing(
-            crate::appearance::preferences_heading("Recognition"),
+            crate::appearance::preferences_heading("Library scanning"),
             |ui| {
-                if ui
-                    .checkbox(
-                        &mut self.prefs.recognition_robust,
-                        "Robust-v1 preprocessing",
-                    )
-                    .changed()
-                {
+                let limit = IndexOptions::worker_limit();
+                let auto = IndexOptions::analysis_workers(0, limit);
+                let choice = &mut self.prefs.analysis_workers;
+                let old = *choice;
+                let label = if old == 0 {
+                    format!("Auto ({auto})")
+                } else {
+                    IndexOptions::analysis_workers(old, limit).to_string()
+                };
+                egui::ComboBox::from_label("Audio analysis threads")
+                    .selected_text(label)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(choice, 0, format!("Auto ({auto})"));
+                        for n in 1..=limit {
+                            ui.selectable_value(choice, n, n.to_string());
+                        }
+                    });
+                let threads = IndexOptions::analysis_workers(*choice, limit);
+                ui.weak(format!(
+                    "Next scan · File checks up to {} · Audio analysis up to {threads} of {limit} CPU threads",
+                    threads.min(2)
+                ));
+                ui.weak("Auto leaves CPU time for playback. Higher settings may speed up large scans.");
+                if old != *choice {
                     self.mark_dirty(ctx);
                 }
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("CLAP model folder…").clicked()
-                        && let Some(path) = rfd::FileDialog::new().pick_folder()
-                    {
-                        self.prefs.recognition_model = Some(path);
-                        self.mark_dirty(ctx);
-                    }
-                    if ui.button("ONNX Runtime…").clicked()
-                        && let Some(path) = rfd::FileDialog::new().pick_file()
-                    {
-                        self.prefs.onnx_runtime = Some(path);
-                        self.mark_dirty(ctx);
-                    }
-                    if ui.button("Clear model").clicked() {
-                        self.prefs.recognition_model = None;
-                        self.mark_dirty(ctx);
-                    }
-                });
-                if let Some(path) = &self.prefs.recognition_model {
-                    ui.label(path.display().to_string());
-                } else {
-                    ui.label("DSP and filename tags");
-                }
-                if let Some(path) = &self.prefs.onnx_runtime {
-                    ui.weak(path.display().to_string());
+            },
+        );
+        ui.collapsing(
+            crate::appearance::preferences_heading("Recognition"),
+            |ui| {
+                if self
+                    .recognition
+                    .options(ui, &mut self.prefs, &self.db, self.indexing)
+                {
+                    self.mark_dirty(ctx);
+                    self.schedule_query(ctx, Duration::ZERO);
                 }
                 ui.horizontal_wrapped(|ui| {
                     let selected = self.active_path().map(Path::to_path_buf);
                     for (name, action) in [
-                        ("Validate model", Some(Recognition::Validate)),
                         ("Test on selected sample", selected.map(Recognition::Test)),
                         (
                             "Analyze library",
@@ -4013,9 +4163,7 @@ impl App {
                     ] {
                         if ui
                             .add_enabled(
-                                !self.indexing
-                                    && self.prefs.recognition_model.is_some()
-                                    && action.is_some(),
+                                !self.indexing && self.recognition.ready() && action.is_some(),
                                 egui::Button::new(name),
                             )
                             .clicked()
@@ -4866,7 +5014,6 @@ impl App {
                     let row = result.ranked(next - 1, self.similar_ascending)?;
                     result.assets.get(&row.id).cloned()
                 }) {
-                    self.ranked_pick += 1;
                     self.select(asset, self.prefs.auto_play, ctx);
                 }
                 self.list_scroll_row = Some(next);
@@ -4972,6 +5119,17 @@ impl App {
                                 self.open_or_defer(OpenSource::Project(path, true), ctx);
                             }
                         } else if self.prefs.show_tags {
+                            if self.prefs.show_libraries {
+                                egui::TopBottomPanel::top("libraries-half")
+                                    .exact_height(ui.available_height() * 0.5)
+                                    .resizable(false)
+                                    .frame(egui::Frame::NONE)
+                                    .show_separator_line(true)
+                                    .show_inside(ui, |ui| {
+                                        layout::bounded(ui, |ui| self.library_panel(ui, ctx))
+                                    });
+                                ui.add_space(4.0);
+                            }
                             if self.tags_panel(ui) {
                                 self.changed(ctx);
                             }
@@ -5432,6 +5590,44 @@ fn sample_scroll(
     }
 }
 
+fn fit_columns(
+    columns: &[(String, f32)],
+    saved: &std::collections::BTreeMap<String, f32>,
+    space: f32,
+) -> Vec<f32> {
+    // Old workspaces store absolute pixel widths. Treat these as preferences
+    // and share the available space, including after toggling a column.
+    let mut widths: Vec<_> = columns
+        .iter()
+        .map(|(name, weight)| {
+            saved
+                .get(name)
+                .copied()
+                .unwrap_or_else(|| match name.as_str() {
+                    "Class" => 48.0,
+                    "BPM" => 58.0,
+                    "Time" | "Rate" => 67.0,
+                    _ => weight.max(0.09) * 760.0,
+                })
+                .clamp(1.0, 1600.0)
+        })
+        .collect();
+    let mut remaining = space;
+    let mut total = widths.iter().sum::<f32>();
+    let min = (space / columns.len().max(1) as f32 * 0.55).min(28.0);
+    let mut order: Vec<_> = (0..widths.len()).collect();
+    order.sort_by(|&a, &b| widths[a].total_cmp(&widths[b]));
+    for index in order {
+        let weight = widths[index];
+        widths[index] = (weight * remaining / total.max(0.001))
+            .max(min)
+            .min(remaining);
+        remaining -= widths[index];
+        total -= weight;
+    }
+    widths
+}
+
 fn column_drag_width(ui: &egui::Ui, grip: &egui::Response, width: f32) -> Option<f32> {
     let (press, cursor, down) = ui.input(|input| {
         let press = input.events.iter().rev().find_map(|event| match event {
@@ -5786,6 +5982,150 @@ mod acceptance {
     use super::*;
 
     #[test]
+    fn list_columns_share_the_viewport_even_with_saved_widths() {
+        let mut columns = Workspace::default().columns;
+        let saved =
+            std::collections::BTreeMap::from([("Sample".into(), 1600.0), ("Tags".into(), 420.0)]);
+        while !columns.is_empty() {
+            for width in [140.0, 320.0, 680.0, 1900.0] {
+                let sizes = fit_columns(&columns, &saved, width);
+                assert!((sizes.iter().sum::<f32>() - width).abs() < 0.01);
+                assert!(sizes.iter().all(|w| *w > 0.0));
+            }
+            columns.pop();
+        }
+    }
+
+    #[test]
+    fn removing_one_filter_keeps_other_groups_and_rejections() {
+        let mut f = Filters {
+            tags: "kick,snare;bass".into(),
+            rejected: "dark,quiet".into(),
+            ..Default::default()
+        };
+        f.tag_tiles[1].push("beat box".into());
+        f.remove_tag_filter("snare");
+        f.remove_tag_filter("dark");
+        f.remove_tag_filter("beat box");
+        assert_eq!(f.tags, "kick;bass");
+        assert_eq!(f.rejected, "quiet");
+        assert!(f.tag_tiles[1].is_empty());
+    }
+
+    fn render_workspace(
+        app: &mut App,
+        ctx: &egui::Context,
+        modifiers: egui::Modifiers,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1240.0, 760.0),
+                )),
+                modifiers,
+                events,
+                ..Default::default()
+            },
+            |ctx| app.frame(ctx),
+        )
+    }
+
+    fn click_at(app: &mut App, ctx: &egui::Context, pos: egui::Pos2, shift: bool) {
+        let modifiers = egui::Modifiers {
+            shift,
+            ..Default::default()
+        };
+        for pressed in [true, false] {
+            render_workspace(
+                app,
+                ctx,
+                modifiers,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers,
+                    },
+                ],
+            );
+        }
+    }
+
+    fn rail_label(output: &egui::FullOutput, label: &str, right: bool) -> egui::Pos2 {
+        output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(text)
+                    if (text.pos.x > 620.0) == right && text.galley.text() == label =>
+                {
+                    let bounds = text.visual_bounding_rect();
+                    assert!(
+                        s.clip_rect.contains_rect(bounds),
+                        "{label} {bounds:?} outside {:?}",
+                        s.clip_rect
+                    );
+                    Some(bounds.center())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("Missing {label}"))
+    }
+
+    #[test]
+    fn expanded_rails_fit_large_text_without_opening_an_editor() {
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::new(temp.path().join("test.sqlite"), &ctx);
+        wait_until(&mut app, &ctx, |a| a.ready);
+        app.prefs.navigation_expanded = true;
+        app.prefs.appearance.scale_font(8.0);
+        app.prefs.appearance.apply(&ctx);
+        render_workspace(&mut app, &ctx, Default::default(), vec![]);
+        click_at(
+            &mut app,
+            &ctx,
+            egui::pos2(1213.0, layout::HEADER_HEIGHT + 23.0),
+            false,
+        );
+        assert!(app.prefs.edit_rail_expanded);
+        assert!(!app.edit_tools_visible() && !app.editor.busy);
+        let output = render_workspace(&mut app, &ctx, Default::default(), vec![]);
+        rail_label(&output, "Similarity aspects", false);
+        for tab in Tab::ALL {
+            rail_label(&output, tab.control().1, true);
+        }
+        rail_label(&output, "Reset all edits", true);
+    }
+
+    #[test]
+    fn shift_click_splits_the_browser_and_either_panel_can_close() {
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::new(temp.path().join("test.sqlite"), &ctx);
+        wait_until(&mut app, &ctx, |a| a.ready);
+        app.prefs.navigation_expanded = true;
+        let click = |app: &mut App, label: &str, shift: bool| {
+            let output = render_workspace(app, &ctx, Default::default(), vec![]);
+            click_at(app, &ctx, rail_label(&output, label, false), shift);
+        };
+        click(&mut app, "Tags", true);
+        assert!(app.prefs.show_libraries && app.prefs.show_tags);
+        click(&mut app, "Tags", false);
+        assert!(app.prefs.show_libraries && !app.prefs.show_tags);
+        click(&mut app, "Tags", true);
+        click(&mut app, "Libraries", false);
+        assert!(!app.prefs.show_libraries && app.prefs.show_tags);
+        click(&mut app, "Libraries", false);
+        click(&mut app, "Tags", false);
+        assert!(!app.prefs.show_libraries && app.prefs.show_tags);
+    }
+
+    #[test]
     fn column_resize_tracks_the_press_across_frames_and_accepts_a_fast_drag() {
         let ctx = egui::Context::default();
         let render = |events, width| {
@@ -6021,9 +6361,23 @@ mod acceptance {
         app.timeline.cursor = 3;
         assert!(app.edit_rail_visible());
         assert!(!app.edit_tools_visible());
-        app.open_edit_tools(&ctx, Tab::Crop);
+        let toggle = egui::pos2(1213.0, layout::HEADER_HEIGHT + 23.0);
+        render_workspace(&mut app, &ctx, Default::default(), vec![]);
+        click_at(&mut app, &ctx, toggle, false);
+        assert!(app.prefs.edit_rail_expanded);
+        assert!(!app.edit_tools_visible() && !app.editor.busy);
+        let output = render_workspace(&mut app, &ctx, Default::default(), vec![]);
+        let crop = rail_label(&output, "Crop & level", true);
+        click_at(&mut app, &ctx, crop, false);
         wait_until(&mut app, &ctx, |app| app.editor.active());
+        click_at(&mut app, &ctx, toggle, false);
+        assert!(!app.prefs.edit_rail_expanded && app.edit_tools_visible());
         assert_eq!(app.timeline.frames(), 16);
+        app.preview_timeline = Some(Timeline::new(Some(10)));
+        app.stop();
+        assert_eq!(app.playback_timeline().frames(), 10);
+        app.stop_and_release_preview();
+        assert_eq!(app.playback_timeline().frames(), 16);
         assert_eq!(app.timeline.selection, selection);
         assert_eq!(app.timeline.cursor, 3);
         assert_eq!(app.editor.tab().control().1, "Crop & level");
@@ -6249,6 +6603,56 @@ mod acceptance {
             |ctx| app.frame(ctx),
         );
         start.elapsed().as_secs_f64() * 1000.0
+    }
+
+    #[test]
+    #[ignore = "run this test executable next to an extracted Windows package"]
+    fn portable_first_scan() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("test.sqlite");
+        let ctx = egui::Context::default();
+        let mut app = App::new(db.clone(), &ctx);
+        wait_until(&mut app, &ctx, |a| a.ready);
+        let folder = temp.path().join("samples");
+        std::fs::create_dir(&folder).unwrap();
+        let clip = vasilka_media::Clip {
+            data: (0..16000).map(|i| (i as f32 * 0.1).sin() * 0.5).collect(),
+            rate: 16000,
+            channels: 1,
+            markers: Default::default(),
+        };
+        vasilka_catalog::save_wav(
+            &folder.join("kick.wav"),
+            &clip,
+            vasilka_media::Encoding::Pcm16,
+        )
+        .unwrap();
+        app.index(vec![folder]);
+        let start = Instant::now();
+        while app.indexing || !app.recognition.ready() {
+            frame(&mut app, &ctx, 1240.0);
+            assert!(
+                start.elapsed() < Duration::from_secs(180),
+                "{} {:?}",
+                app.notice,
+                app.problem
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            app.notice.contains("CLAP 1 analyzed"),
+            "{} {:?}",
+            app.notice,
+            app.problem
+        );
+        assert!(app.prefs.recognition_model.is_none());
+        app.prefs.recognition_disabled = true;
+        eframe::App::on_exit(&mut app, None);
+        drop(app);
+        let mut reopened = App::new(db, &ctx);
+        wait_until(&mut reopened, &ctx, |a| a.ready);
+        assert!(reopened.prefs.clap().is_none());
+        assert!(reopened.prefs.recognition_disabled);
     }
 
     fn p95(values: &mut [f64]) -> f64 {

@@ -156,6 +156,8 @@ pub struct AssetRow {
     pub tags: Vec<Tag>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fl_studio: Option<crate::FlMetadata>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fl_project_bpm: Option<f64>,
 }
 
 pub fn fold(text: &str) -> String {
@@ -286,12 +288,11 @@ pub(crate) fn asset_select(fts: bool) -> String {
             {class} AS order_effective_class,
             CASE WHEN u.sample_class IS NOT NULL OR json_extract(la.legacy_user,'$.overrides.sound_class') IS NOT NULL THEN 'manual'
                 WHEN la.flp_loop AND d.class_source='default' THEN 'fl-studio-project' ELSE d.class_source END,
-            CASE WHEN {class}='loop' THEN coalesce({manual_bpm},d.stated_bpm,la.flp_bpm,
-                CASE WHEN la.flp_candidates IS NULL THEN coalesce(la.folder_bpm,d.detected_bpm,d.bpm) END) END AS order_effective_tempo,
+            CASE WHEN {class}='loop' THEN coalesce({manual_bpm},la.flp_bpm,
+                CASE WHEN la.flp_candidates IS NULL THEN coalesce(d.stated_bpm,la.folder_bpm,d.detected_bpm,d.bpm) END) END AS order_effective_tempo,
             CASE WHEN {class}='loop' THEN CASE WHEN {manual_bpm} IS NOT NULL THEN 'manual'
-                WHEN d.stated_bpm IS NOT NULL THEN 'filename'
                 WHEN la.flp_bpm IS NOT NULL THEN CASE WHEN la.flp_candidates IS NOT NULL THEN 'fl-studio-audio' ELSE 'fl-studio-project' END
-                WHEN la.flp_candidates IS NOT NULL THEN NULL WHEN la.folder_bpm IS NOT NULL THEN 'folder'
+                WHEN la.flp_candidates IS NOT NULL THEN NULL WHEN d.stated_bpm IS NOT NULL THEN 'filename' WHEN la.folder_bpm IS NOT NULL THEN 'folder'
                 WHEN d.detected_bpm IS NOT NULL THEN 'audio-autocorrelation' ELSE d.bpm_source END END,
             d.bpm_confidence,coalesce(u.midi,json_extract(la.legacy_user,'$.overrides.note'),d.midi),
             d.cents,CASE WHEN u.midi IS NOT NULL OR json_extract(la.legacy_user,'$.overrides.note') IS NOT NULL
@@ -303,7 +304,7 @@ pub(crate) fn asset_select(fts: bool) -> String {
             CASE WHEN la.missing THEN 'missing' WHEN m.generation=a.generation AND m.decoder!='python-v4' THEN 'ready'
                  WHEN m.generation=a.generation AND m.decoder='python-v4' THEN 'legacy'
                  WHEN j.state IS NOT NULL THEN j.state WHEN m.generation IS NOT NULL THEN 'stale' ELSE 'pending' END,
-            la.legacy_user,a.generation,l.root,d.detected_bpm,d.detected_midi,d.analysis_rate,la.flp_metadata
+            la.legacy_user,a.generation,l.root,d.detected_bpm,d.detected_midi,d.analysis_rate,la.flp_metadata,la.flp_bpm
          {candidate}
          JOIN library_assets la ON la.asset_id=a.id AND la.library_id=(
             SELECT s.library_id FROM library_assets s JOIN libraries r ON r.id=s.library_id
@@ -316,7 +317,8 @@ pub(crate) fn asset_select(fts: bool) -> String {
          LEFT JOIN descriptors d ON d.asset_id=a.id
          LEFT JOIN jobs j ON j.rowid=(SELECT j2.rowid FROM jobs j2 WHERE j2.asset_id=a.id
               AND j2.generation=a.generation AND j2.stage='decode' ORDER BY updated DESC LIMIT 1)
-         WHERE a.id>?3 AND (?4 OR coalesce(u.hidden,json_extract(la.legacy_user,'$.hidden'),0)=0)
+         WHERE a.id>?3 AND NOT EXISTS(SELECT 1 FROM empty_wave_assets e WHERE e.asset_id=a.id)
+           AND (?4 OR coalesce(u.hidden,json_extract(la.legacy_user,'$.hidden'),0)=0)
            AND (?5 IS NULL OR coalesce(u.favorite,json_extract(la.legacy_user,'$.favorite'),0)=?5){}",
         if fts { " AND search_fts MATCH ?6 AND search_fts.rowid>?3" } else { " AND ?6 IS NULL" })
 }
@@ -379,6 +381,7 @@ pub(crate) fn read_row(
             analysis_rate: r.get(41)?,
             tags: Vec::new(),
             fl_studio,
+            fl_project_bpm: r.get(43)?,
         },
         r.get(36)?,
         r.get(37)?,
@@ -391,7 +394,7 @@ impl Catalog {
         let db = self.reader()?;
         let mut query = db.prepare(
             "SELECT a.filename FROM assets a LEFT JOIN asset_user u ON u.asset_id=a.id
-             WHERE EXISTS (
+             WHERE NOT EXISTS(SELECT 1 FROM empty_wave_assets e WHERE e.asset_id=a.id) AND EXISTS (
                  SELECT 1 FROM library_assets la JOIN libraries l ON l.id=la.library_id
                  WHERE la.asset_id=a.id AND l.enabled AND NOT la.excluded AND NOT la.missing
                      AND NOT coalesce(u.hidden,json_extract(la.legacy_user,'$.hidden'),0)
@@ -449,7 +452,7 @@ impl Catalog {
     pub fn search(&self, options: &Search) -> Result<Vec<AssetRow>> {
         let mut db = self.reader()?;
         let tx = db.transaction()?;
-        query(&tx, options, None, false)
+        query(&tx, options, None, None)
     }
     pub fn search_asset(&self, options: &Search, id: i64) -> Result<Option<AssetRow>> {
         let mut db = self.reader()?;
@@ -457,17 +460,26 @@ impl Catalog {
         let mut options = options.clone();
         options.after_id = 0;
         options.limit = 1;
-        Ok(query(&tx, &options, Some(id), false)?.pop())
+        Ok(query(&tx, &options, Some(id), None)?.pop())
     }
 
     pub fn random_asset(&self, options: &Search) -> Result<Option<AssetRow>> {
+        self.random_asset_cancellable(options, &|| false)
+    }
+
+    pub fn random_asset_cancellable(
+        &self,
+        options: &Search,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<AssetRow>> {
         let mut db = self.reader()?;
         let tx = db.transaction()?;
         let mut options = options.clone();
         options.after_id = 0;
         options.sort = None;
         options.limit = 1;
-        Ok(query(&tx, &options, None, true)?.pop())
+        options.include_missing = false;
+        Ok(query(&tx, &options, None, Some(cancelled))?.pop())
     }
 }
 
@@ -475,7 +487,7 @@ fn query(
     db: &Connection,
     options: &Search,
     id: Option<i64>,
-    random: bool,
+    random: Option<&dyn Fn() -> bool>,
 ) -> Result<Vec<AssetRow>> {
     let mut scoped = options.clone();
     if let Some(text) = options.text.strip_prefix('/')
@@ -568,7 +580,7 @@ fn query(
             let mut query = options.clone();
             query.after_id = 0;
             query.limit = 1;
-            let row = self::query(db, &query, Some(after), false)?
+            let row = self::query(db, &query, Some(after), None)?
                 .pop()
                 .ok_or_else(|| invalid("Sorted result changed; refresh the list"))?;
             cursor = Some(sort.key(&row));
@@ -602,7 +614,7 @@ fn query(
             .join(" OR ");
         sql.push_str(&format!(" AND coalesce((SELECT ({alternatives}) FROM search_docs projection WHERE projection.asset_id=a.id),1)"));
     }
-    sql.push_str(if random {
+    sql.push_str(if random.is_some() {
         " ORDER BY random()"
     } else {
         &order_by
@@ -653,7 +665,7 @@ fn query(
         .collect::<Result<Vec<_>>>()?;
     let mut result = Vec::new();
     let limit = options.limit.clamp(1, 10000);
-    while result.len() < limit {
+    while result.len() < limit && !random.is_some_and(|cancelled| cancelled()) {
         let Some(row) = rows.next()? else {
             break;
         };
@@ -679,6 +691,11 @@ fn query(
             continue;
         }
         row.tags = tags::effective(db, row.id, row.library_id, legacy.as_deref(), false)?;
+        // A tag may have multiple sources. Keep the manual assignment when
+        // presenting one label per tag, while Catalog::tags retains provenance.
+        row.tags
+            .sort_by(|a, b| a.id.cmp(&b.id).then_with(|| a.state.cmp(&b.state)));
+        row.tags.dedup_by(|a, b| a.id == b.id);
         let has_tag = |(id, partial): &(String, Option<String>)| {
             if id == "<no tag>" {
                 row.tags.is_empty()
@@ -713,6 +730,9 @@ fn query(
             }) {
                 continue;
             }
+        }
+        if random.is_some() && !vasilka_media::PcmSource::can_start_playback(&row.source) {
+            continue;
         }
         result.push(row);
     }

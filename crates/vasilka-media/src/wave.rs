@@ -1,6 +1,6 @@
 use std::{
     fs::File,
-    io::{self, Read, Seek, SeekFrom},
+    io::{self, BufReader, Read, Seek, SeekFrom},
     path::Path,
 };
 
@@ -16,6 +16,72 @@ pub struct WaveMarkers {
     pub forward_loop: Option<(u64, u64)>,
     pub unity_midi: Option<u32>,
     pub cues: Vec<Cue>,
+}
+
+/// Identify a WAV with no audio payload without decoding or reading its data.
+/// Other container signatures and ambiguous chunk layouts go to the decoder.
+pub fn wave_has_no_audio(path: &Path) -> io::Result<bool> {
+    let source = File::open(path)?;
+    let length = source.metadata()?.len();
+    let mut file = BufReader::new(source);
+    let mut header = [0; 12];
+    if length < header.len() as u64 {
+        return Ok(true);
+    }
+    file.read_exact(&mut header)?;
+    let big_endian = &header[..4] == b"RIFX";
+    let large = &header[..4] == b"RF64" || &header[..4] == b"BW64";
+    if &header[8..] != b"WAVE" || !(big_endian || large || &header[..4] == b"RIFF") {
+        return Ok(false);
+    }
+    let size = |bytes: [u8; 4]| {
+        if big_endian {
+            u32::from_be_bytes(bytes)
+        } else {
+            u32::from_le_bytes(bytes)
+        }
+    };
+    let declared_end = u64::from(size(header[4..8].try_into().unwrap())) + 8;
+    let end = if large || declared_end <= 12 {
+        length
+    } else {
+        length.min(declared_end)
+    };
+    let mut large_data_size = None;
+    while file.stream_position()? + 8 <= end {
+        let mut chunk = [0; 8];
+        file.read_exact(&mut chunk)?;
+        let mut length = u64::from(size(chunk[4..].try_into().unwrap()));
+        let start = file.stream_position()?;
+        match &chunk[..4] {
+            b"ds64" if large && length >= 16 && end - start >= 16 => {
+                let mut sizes = [0; 16];
+                file.read_exact(&mut sizes)?;
+                large_data_size = Some(u64::from_le_bytes(sizes[8..].try_into().unwrap()));
+            }
+            b"data" => {
+                if large && length == u64::from(u32::MAX) {
+                    length = large_data_size.unwrap_or(length);
+                }
+                if start == end || length != 0 {
+                    return Ok(start == end);
+                }
+            }
+            b"LIST" if length >= 4 && end - start >= 4 => {
+                let mut kind = [0; 4];
+                file.read_exact(&mut kind)?;
+                if &kind == b"wavl" {
+                    return Ok(false);
+                }
+            }
+            _ => {}
+        }
+        if length > end - start {
+            return Ok(false);
+        }
+        file.seek(SeekFrom::Start(start + length + length % 2))?;
+    }
+    Ok(true)
 }
 
 /// Read the Broadcast WAV origination date or the RIFF INFO creation date.

@@ -104,6 +104,8 @@ enum Zoom {
 
 pub enum Action {
     None,
+    EditTags,
+    FlProjectInfo,
     Seek,
     Selection,
     Zoom,
@@ -119,6 +121,8 @@ pub struct Timeline {
     pub bpm: Option<f64>,
     pub spectrum: Option<egui::TextureHandle>,
     pub edit_markers: bool,
+    pub catalog_sample: bool,
+    pub has_fl_project: bool,
     pub pending: bool,
     pub error: Option<String>,
     pub cursor: u64,
@@ -553,6 +557,14 @@ impl Timeline {
                     .clicked()
             {
                 editor.use_noise_profile(start, end, rate);
+                ui.close();
+            }
+            if self.catalog_sample && ui.button("Edit tags").clicked() {
+                action = Action::EditTags;
+                ui.close();
+            }
+            if self.has_fl_project && ui.button("Show FL project info").clicked() {
+                action = Action::FlProjectInfo;
                 ui.close();
             }
             if ui.button("Clear selection").clicked() {

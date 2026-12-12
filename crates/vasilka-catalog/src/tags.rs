@@ -357,9 +357,46 @@ pub(crate) fn sync_fl_membership(
     db: &Connection,
     id: i64,
     library: i64,
-    in_project: bool,
+    metadata: Option<&str>,
 ) -> Result<()> {
-    let changed = if in_project {
+    let mut changed = db
+        .prepare_cached("DELETE FROM asset_tags WHERE asset_id=?1 AND provenance='fl-studio'")?
+        .execute([id])?;
+    if let Some(json) = metadata {
+        let info: crate::FlMetadata = serde_json::from_str(json)?;
+        let mut insert = db.prepare_cached(
+            "INSERT OR IGNORE INTO asset_tags(asset_id,tag_id,provenance,state,generation)
+            SELECT id,?2,'fl-studio','automatic',generation FROM assets WHERE id=?1",
+        )?;
+        let mut aliases = db.prepare_cached(
+            "SELECT tag_id,term,0 FROM filename_aliases UNION ALL
+             SELECT id,label,1 FROM tags WHERE vocabulary='manual-v1' AND id<>'fls'",
+        )?;
+        for project in info.projects {
+            for name in project.tracks.iter().chain([&project.name]) {
+                let words = name_words(name);
+                for tag in name_ids(&words, false) {
+                    changed += insert.execute(params![id, tag])?;
+                }
+                let words = alias_term(name);
+                let mut rules = aliases.query([])?;
+                while let Some(rule) = rules.next()? {
+                    let term = rule.get_ref(1)?.as_str()?;
+                    let normalized;
+                    let term = if rule.get::<_, bool>(2)? {
+                        normalized = alias_term(term);
+                        normalized.as_str()
+                    } else {
+                        term
+                    };
+                    if !term.is_empty() && matches_alias(&words, term) {
+                        changed += insert.execute(params![id, rule.get_ref(0)?.as_str()?])?;
+                    }
+                }
+            }
+        }
+    }
+    changed += if metadata.is_some() {
         db.prepare_cached(
             "INSERT OR IGNORE INTO membership_tags
              SELECT ?1, id, 'fls', generation FROM assets WHERE id=?2",
@@ -725,7 +762,90 @@ pub(crate) fn change_tag(tx: &Connection, id: i64, key: &str, state: Option<bool
     Ok(())
 }
 
+#[derive(Serialize, Deserialize)]
+struct UserTags {
+    version: u32,
+    tags: Vec<UserTag>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct UserTag {
+    label: String,
+    group: String,
+    aliases: Vec<String>,
+}
+
 impl Catalog {
+    /// Transfer the vocabulary, without file paths or per-sample assignments.
+    pub fn export_user_tags(&self, path: &Path) -> Result<usize> {
+        let db = self.reader()?;
+        let mut query=db.prepare("SELECT label,tag_group,coalesce((SELECT json_group_array(term) FROM filename_aliases WHERE tag_id=t.id),'[]')
+            FROM tags t WHERE vocabulary='manual-v1' AND id<>'fls' ORDER BY id")?;
+        let mut rows = query.query([])?;
+        let mut tags = Vec::new();
+        while let Some(row) = rows.next()? {
+            tags.push(UserTag {
+                label: row.get(0)?,
+                group: row.get(1)?,
+                aliases: serde_json::from_str(row.get_ref(2)?.as_str()?)?,
+            });
+        }
+        let count = tags.len();
+        let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+        serde_json::to_writer_pretty(&mut file, &UserTags { version: 1, tags })?;
+        file.as_file().sync_all()?;
+        file.persist(path)?;
+        Ok(count)
+    }
+
+    pub fn import_user_tags(&self, path: &Path) -> Result<(usize, usize)> {
+        let file: UserTags =
+            serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(path)?))?;
+        if file.version != 1 {
+            return Err(invalid("Unsupported tag file version"));
+        }
+        let mut writer = self.writer()?;
+        let tx = writer.db.transaction()?;
+        seed(&tx)?;
+        let total = file.tags.len();
+        let mut count = 0;
+        for tag in file.tags {
+            let label = tag.label.trim();
+            let id = canonical_id(label);
+            if id.is_empty()
+                || id.contains([',', ';', '\0'])
+                || !matches!(tag.group.as_str(), "character" | "instrument" | "custom")
+            {
+                return Err(invalid("Invalid tag name or category"));
+            }
+            if tx.execute(
+                "INSERT OR IGNORE INTO tags VALUES (?1,?2,?3,'manual-v1')",
+                params![id, label, tag.group],
+            )? == 0
+            {
+                continue;
+            }
+            for term in tag
+                .aliases
+                .iter()
+                .map(|s| alias_term(s))
+                .filter(|s| !s.is_empty())
+            {
+                tx.execute(
+                    "INSERT OR IGNORE INTO filename_aliases VALUES (?1,?2)",
+                    params![id, term],
+                )?;
+            }
+            if !tag.aliases.is_empty() {
+                update_alias_matches(&tx, &id)?;
+            }
+            count += 1;
+        }
+        bump(&tx, "browse")?;
+        tx.commit()?;
+        Ok((count, total - count))
+    }
+
     pub fn used_vocabulary(&self) -> Result<Vec<(String, String, String)>> {
         let db = self.reader()?;
         // Check the indexed sources in bulk. Memberships with legacy overrides
@@ -735,6 +855,7 @@ impl Catalog {
                 SELECT m.library_id,m.asset_id,m.legacy_user
                 FROM library_assets m JOIN libraries l ON l.id=m.library_id
                 WHERE l.enabled AND NOT m.missing AND NOT m.excluded
+                  AND NOT EXISTS(SELECT 1 FROM empty_wave_assets e WHERE e.asset_id=m.asset_id)
              ), candidates AS (
                 SELECT a.asset_id,a.legacy_user,x.tag_id,x.state
                 FROM asset_tags x JOIN active a USING(asset_id)
@@ -760,6 +881,7 @@ impl Catalog {
             "SELECT m.asset_id,m.library_id,m.legacy_user
              FROM library_assets m JOIN libraries l ON l.id=m.library_id
              WHERE l.enabled AND NOT m.missing AND NOT m.excluded AND m.legacy_user IS NOT NULL
+               AND NOT EXISTS(SELECT 1 FROM empty_wave_assets e WHERE e.asset_id=m.asset_id)
                AND (trim(coalesce(m.legacy_user->>'$.tags',''))<>''
                  OR json_array_length(m.legacy_user,'$.overrides.manual_tags')>0
                  OR json_array_length(m.legacy_user,'$.overrides.rejected_tags')>0)",
@@ -855,6 +977,21 @@ impl Catalog {
     }
 
     pub fn edit_tags(&self, ids: &[i64], added: &str, removed: &str) -> Result<()> {
+        self.edit_tags_in_group(ids, added, removed, false)
+    }
+
+    pub fn edit_tags_in_group(
+        &self,
+        ids: &[i64],
+        added: &str,
+        removed: &str,
+        instrument: bool,
+    ) -> Result<()> {
+        let labels = added
+            .split([',', ';'])
+            .map(str::trim)
+            .map(|name| (canonical_id(name), name))
+            .collect::<BTreeMap<_, _>>();
         let parse = |text: &str| {
             text.split([',', ';'])
                 .map(canonical_id)
@@ -869,7 +1006,21 @@ impl Catalog {
         let mut writer = self.writer()?;
         let tx = writer.db.transaction()?;
         seed(&tx)?;
-        for tag in added.symmetric_difference(&removed) {
+        let group = if instrument {
+            "instrument"
+        } else {
+            "character"
+        };
+        for tag in added.difference(&removed) {
+            let label = labels[tag];
+            tx.execute(
+                "INSERT INTO tags VALUES(?1,?2,?3,'manual-v1')
+                ON CONFLICT(id) DO UPDATE SET label=excluded.label,tag_group=excluded.tag_group
+                WHERE tags.vocabulary='manual-v1' AND tags.tag_group='custom' AND tags.id<>'fls'",
+                params![tag, label, group],
+            )?;
+        }
+        for tag in removed.difference(&added) {
             ensure_label(&tx, tag)?;
         }
         for &id in ids {

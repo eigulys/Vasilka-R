@@ -54,6 +54,44 @@ pub enum Icon {
     ChevronDown,
 }
 
+#[derive(Clone, Copy)]
+pub enum Rail {
+    Navigation,
+    Edit,
+}
+
+impl Rail {
+    const ICON_WIDTH: f32 = 55.0;
+    const LABEL_INSET: f32 = 49.0;
+    const PADDING: f32 = 14.0;
+
+    pub fn width(
+        self,
+        ctx: &egui::Context,
+        expanded: bool,
+        labels: impl IntoIterator<Item = &'static str>,
+    ) -> f32 {
+        if !expanded {
+            return Self::ICON_WIDTH;
+        }
+        let font = egui::TextStyle::Button.resolve(&ctx.style());
+        ctx.fonts_mut(|fonts| {
+            let measure = |label: &str| {
+                fonts
+                    .layout_no_wrap(label.to_owned(), font.clone(), Color32::WHITE)
+                    .size()
+                    .x
+            };
+            let longest = labels.into_iter().map(measure).fold(0.0, f32::max);
+            let inset = match self {
+                Self::Navigation => Self::LABEL_INSET,
+                Self::Edit => Self::PADDING,
+            };
+            (inset + longest + Self::PADDING).ceil()
+        })
+    }
+}
+
 impl Icon {
     pub fn button(self, ui: &mut Ui, label: &str, active: bool, enabled: bool) -> Response {
         ui.add_enabled_ui(enabled, |ui| {
@@ -99,6 +137,21 @@ impl Icon {
     }
 
     pub fn navigation(self, ui: &mut Ui, label: &str, expanded: bool, active: bool) -> Response {
+        self.rail_button(ui, label, Rail::Navigation, expanded, active)
+    }
+
+    pub fn edit_tool(self, ui: &mut Ui, label: &str, expanded: bool, active: bool) -> Response {
+        self.rail_button(ui, label, Rail::Edit, expanded, active)
+    }
+
+    fn rail_button(
+        self,
+        ui: &mut Ui,
+        label: &str,
+        rail: Rail,
+        expanded: bool,
+        active: bool,
+    ) -> Response {
         let (rect, response) =
             ui.allocate_exact_size(Vec2::new(ui.available_width(), 40.0), Sense::click());
         response.widget_info(|| {
@@ -113,8 +166,16 @@ impl Icon {
         } else {
             ui.visuals().weak_text_color()
         };
-        let icon_x = rect.left() + 27.0;
-        self.draw(ui, Pos2::new(icon_x, rect.center().y), 21.0, color);
+        let edit = matches!(rail, Rail::Edit);
+        let toggle = matches!(self, Self::ExpandTools | Self::CollapseTools);
+        if !edit || !expanded || toggle {
+            let icon_x = if edit {
+                rect.right() - 27.0
+            } else {
+                rect.left() + 27.0
+            };
+            self.draw(ui, Pos2::new(icon_x, rect.center().y), 21.0, color);
+        }
         if active || response.has_focus() {
             let x = rect.left() + 2.0;
             ui.painter().vline(
@@ -123,9 +184,14 @@ impl Icon {
                 Stroke::new(2.0_f32, color),
             );
         }
-        if expanded {
+        if expanded && !toggle {
+            let inset = if edit {
+                Rail::PADDING
+            } else {
+                Rail::LABEL_INSET
+            };
             ui.painter().text(
-                Pos2::new(rect.left() + 49.0, rect.center().y),
+                Pos2::new(rect.left() + inset, rect.center().y),
                 Align2::LEFT_CENTER,
                 label,
                 egui::TextStyle::Button.resolve(ui.style()),

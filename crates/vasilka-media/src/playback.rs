@@ -1,7 +1,10 @@
 use std::{error::Error, io, num::NonZeroU32};
 
 use audioadapter_buffers::direct::InterleavedSlice;
-use rubato::{Fft, FixedSync, Resampler};
+use rubato::{
+    Async, Fft, FixedAsync, FixedSync, Resampler, SincInterpolationParameters,
+    SincInterpolationType, WindowFunction,
+};
 use vasilka_core::StereoFrame;
 
 use crate::PcmSource;
@@ -82,7 +85,7 @@ fn read_range(
 }
 
 struct StereoResampler {
-    resampler: Fft<f32>,
+    resampler: Box<dyn Resampler<f32>>,
     input: Vec<StereoFrame>,
     output: Vec<StereoFrame>,
     cursor: usize,
@@ -104,19 +107,39 @@ impl StereoResampler {
         let input_unit = (input_rate / a) as usize;
         let output_unit = (output_rate / a) as usize;
         let max_multiple = MAX_RATE_BLOCK / input_unit.max(output_unit);
-        if max_multiple == 0 {
-            return Err(io::Error::other("rate pair exceeds the supported FFT block size").into());
-        }
-        let chunk = input_unit * FFT_CHUNK.div_ceil(input_unit).min(max_multiple);
-        let resampler = Fft::new(
-            input_rate as usize,
-            output_rate as usize,
-            chunk,
-            2,
-            FixedSync::Both,
-        )?;
+        // Chromatic playback often produces relatively prime rates. Keep the
+        // working set bounded without rounding those ratios to an FFT grid.
+        let resampler: Box<dyn Resampler<f32>> = if max_multiple == 0 {
+            let ratio = f64::from(output_rate) / f64::from(input_rate);
+            if !(1.0 / 128.0..=128.0).contains(&ratio) {
+                return Err(io::Error::other("unsupported playback rate ratio").into());
+            }
+            Box::new(Async::new_sinc(
+                ratio,
+                1.0,
+                &SincInterpolationParameters {
+                    sinc_len: 128,
+                    f_cutoff: None,
+                    interpolation: SincInterpolationType::Cubic,
+                    oversampling_factor: 16,
+                    window: WindowFunction::BlackmanHarris2,
+                },
+                FFT_CHUNK,
+                2,
+                FixedAsync::Input,
+            )?)
+        } else {
+            let chunk = input_unit * FFT_CHUNK.div_ceil(input_unit).min(max_multiple);
+            Box::new(Fft::new(
+                input_rate as usize,
+                output_rate as usize,
+                chunk,
+                2,
+                FixedSync::Both,
+            )?)
+        };
         let input = vec![[0.0; 2]; resampler.input_frames_next()];
-        let output = vec![[0.0; 2]; resampler.output_frames_next()];
+        let output = vec![[0.0; 2]; resampler.output_frames_max()];
         Ok(Self {
             delay: resampler.output_delay(),
             resampler,
@@ -174,7 +197,7 @@ impl StereoResampler {
             self.reached_end = count < self.input.len();
             self.input[count..].fill([0.0; 2]);
         } else {
-            // Flush the FFT delay after the final source chunk.
+            // Flush the filter delay after the final source chunk.
             self.input.fill([0.0; 2]);
         }
         let total_output =

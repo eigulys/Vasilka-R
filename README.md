@@ -1,6 +1,12 @@
-# Vasilka
+# Vasilka 0.2.0
 
-Vasilka yra neprisijungus veikianti garso pavyzdžių darbo stotis, perrašoma Rust kalba. Pirmiausia kuriame ir tikriname „Windows 11“ versiją. „openSUSE“ palaikymas yra vėlesnis tikslas. [Specifikacija](SPECS.md) · [Bandymų rezultatai](STATUS.md) · [Projekto klausimai](KLAUSIMAI.md) · [Sesijos perdavimas](HANDOFF.md)
+„Vasilka“ yra „Rust“ kalba sukurta darbalaukio programa semplams rasti, klausyti, žymėti ir redaguoti. „Windows 11 x64“ paketas veikia be interneto ir „Python“. Pirmas bibliotekos skenavimas naudoja komplekte esantį CLAP modelį. „openSUSE“ dar neišbandyta.
+
+**[Atsisiųsti „Windows x64“ ZIP](https://github.com/eigulys/Vasilka-R/releases/download/v0.2.0/vasilka-v0.2.0-windows-x64.zip)** · [Paleidimas ir atnaujinimas](docs/START.md) · [Leidimo pastabos](CHANGELOG.md)
+
+Išskleisk visą ZIP į rašomą aplanką ir paleisk `Vasilka.cmd` arba `vasilka-desktop.exe`. Pirmą kartą atnaujindamas išsaugok ankstesnio `data` aplanko kopiją. Katalogas ir talpyklos kuriami vietoje. Semplai lieka savo aplankuose.
+
+[Patikros](STATUS.md) · [Projekto sprendimai](KLAUSIMAI.md) · [Specifikacija](SPECS.md) · [Darbai](TOLIAU.md) · [Perdavimas](HANDOFF.md) · [Komponentai ir licencijos](docs/THIRD-PARTY.md)
 
 ## Darbalaukio programa
 
@@ -17,11 +23,34 @@ target/release/vasilka-desktop.exe --catalog target/darbalaukio.sqlite
 
 „Similar“ etaloną perkelia į aktyvaus sąrašo viršų ir po juo išrikiuoja kandidatus. „Aspects“ ir „Similarity“ pateikia grafines juostas, o išsamus pasirinkto rezultato palyginimas rodomas šalia bangos. „Clear filters“ atstato paiešką ir užbaigia „Similar“. Kairiosios juostos „Expand view“ piktograma parodo pilnus rodinių pavadinimus.
 
-„Replace manual tags“ pakeičia pažymėtų semplų rankines žymas. „Reset manual assignments“ atstato automatinį BPM, MIDI natą, klasę bei anksčiau atmestas automatines žymas. „Favorites“ dvigubas paspaudimas paleidžia perklausą. Parinktis „Reveal in library on click“ leidžia vienu paspaudimu atverti semplą jo bibliotekoje. „Libraries → More → Use inherited colors for older subfolders“ įjungia paveldėjimą anksčiau nuspalvintiems poaplankiams.
+Sąrašo stulpeliai automatiškai užpildo turimą plotį. Juos galima keisti tempiant antraštės kraštą, o antraštės kontekstiniame meniu pasirinkus „Reset column widths“ atkurti proporcijas. Po paieškos lauku spustelėk filtrą, kurį nori nuimti. Kai atvertas „Libraries“, laikydamas „Shift“ spustelėk „Tags“. Abi skydelio dalys gauna po pusę aukščio. Spustelėjus vieną iš aktyvių piktogramų, ta dalis uždaroma.
+
+„Edit tags“ veikia semplų sąraše ir katalogo semplo bangos kontekstiniame meniu. Pasirink „Character / timbre“ arba „Sample type“ naujoms žymoms. Programa išsaugo įvestą raidžių dydį. Esamų žymų kategorijos nesikeičia. „File → Export user tags…“ išsaugo vartotojo žymų pavadinimus, grupes ir failų vardų atitikmenis JSON faile. „File → Import user tags…“ kitame kompiuteryje prideda naujas žymas ir praleidžia jau esamas. Semplų keliai ir individualūs priskyrimai neperkeliami. Žymos skydelyje rodomos, kai yra priskirtos bent vienam aktyvios bibliotekos semplui.
+
+„Preferences → Library scanning → Audio analysis threads“ pasirink, kiek gijų skirti garso analizei per kitą skenavimą. Galima rinktis nuo vienos iki visų programai prieinamų loginių procesorių skaičiaus. Pavyzdžiui, turint 8 galima skirti 6. „Auto“ palieka du loginius procesorius kitam darbui, kai jų pakanka, ir pasirenka nuo vienos iki keturių gijų. Failų patikrai naudojamos iki dviejų gijų. CLAP analizė vykdoma atskirai su dviem ONNX gijomis.
+
+### Garso atpažinimas
+
+„Preferences → Recognition“ rodo modelio aplanką, jo failų dydį ir patikros būseną. Programa fone tikrina failus, paruošia žymų etalonus ir atlieka bandomąjį skaičiavimą. Tuo metu galima naršyti ir klausytis. Pirmas skenavimas katalogą naršymui pateikia prieš CLAP klasifikavimą.
+
+- „Test on selected sample“ parodo priimtas žymas, „Analyze library“ klasifikuoja jau įtrauktus semplus.
+- „CLAP model folder…“ pakeičia modelį po sėkmingos patikros. „Use bundled model“ grąžina komplekto modelį. „Disable CLAP“ ir „Enable CLAP“ išsaugo pasirinkimą kataloge.
+- „Download CLAP model“ arba „Repair“ atkuria trūkstamus ar pažeistus komplekto failus. Sutikrinama užfiksuotos versijos SHA-256 ir išbandomas modelis. Nutrūkus ryšiui paspausk dar kartą. Kol modelis nepasiekiamas, veikia DSP ir žymos pagal failų vardus.
+- „ONNX Runtime…“ skirta patikimai išorinei bibliotekai. Keičiant jau įkeltą biblioteką reikia iš naujo paleisti programą.
+
+„Preferences → Recognition → Trim quiet edges and normalize for CLAP“ yra pasirenkamas „robust-v1“ režimas. Jis praverčia, kai semplai turi ilgus tylius kraštus arba skiriasi jų garsumas. Prieš atpažinimą programa garso kopijoje patrumpina tylią pradžią ir pabaigą, iš abiejų pusių palieka po 20 ms ir normalizuoja pikinį lygį. Failai ir perklausa nesikeičia. Parinktis aktyvi pasirinkus vietinį CLAP modelio aplanką.
+
+### Naršymas ir redagavimas
+
+Dešiniosios juostos rodyklė perjungia įrankių piktogramas ir pavadinimus. Pavadinimus galima peržiūrėti dar nepasirinkus semplo. Pasirinkęs semplą spustelėk įrankį, kad atvertum jo nustatymus. Antras to paties įrankio paspaudimas juos užveria.
+
+Pirmą kartą atvėrus senesnį katalogą, programa fone patikrina FL Studio projektus. Eigą rodo būsenos juosta. Pakeitus projektus, pakartotinai skenuok biblioteką arba naudok CLI komandą `refresh-fl-projects`. Pagal projekto ir susietų takelių pavadinimus parenkamos žodyne esančios žymos. Ciklams pirmiausia taikomas rankinis BPM, tada projekto tempas. Kai keli projektai vienodai tikėtini, programa gali pasirinkti vieną jų tempų pagal ritmą ir trukmę. Jei duomenų nepakanka, BPM lieka tuščias. „Show FL project info“ rodo projekto tempą ir vienkartiniams garsams.
+
+„Reset manual assignments“ atstato automatinį BPM, MIDI natą, klasę bei anksčiau atmestas automatines žymas. „Favorites“ dvigubas paspaudimas paleidžia perklausą. Parinktis „Reveal in library on click“ leidžia vienu paspaudimu atverti semplą jo bibliotekoje. „Libraries → More → Use inherited colors for older subfolders“ įjungia paveldėjimą anksčiau nuspalvintiems poaplankiams.
 
 „Tags → New tag“ iškart priskiria naują žymą semplams, kurių failo varde yra jos pavadinimas. Pažymėk žymą ir spausk redagavimo piktogramą „Filename aliases“. Įrašyk trumpinius arba frazes, atskirtus kableliais, pavyzdžiui, `big thump, low punch` prie „Kicks“. Pakeitimai iškart taikomi esamam katalogui ir naujiems failams. `BD`, `SD` ir `CLP` jau priklauso „Kicks“, „Snares“ ir „Claps“. Semplo kontekstinio meniu „Edit tags“ leidžia pridėti ir pašalinti žymas. Skyrikliai yra kablelis ir kabliataškis. Tarpai lieka žymos dalimi, pavyzdžiui, `beat box`. FL Studio projektų aplankų semplai automatiškai gauna „FLS“ žymą. Jų kontekstinio meniu „Show FL project info“ atveria projekto duomenis.
 
-FX įrankiai atveriami dešinėje nuo „Sample View“. „Preview“ perklauso apdorotą semplą ir „Sample View“ parodo jo bangą arba spektrogramą. Vaizdas lieka iki „Stop preview“ arba iki kito pakeitimo. „Quick save“ (`Ctrl+S`) išsaugo ir indeksuoja numeruotą WAV, o „Save As…“ leidžia pasirinkti kelią. „Drag sample“ paruošia visą apdorotą WAV vilkimo metu ir panaudoja peržiūros renderį, jei nustatymai sutampa. Laikant `Alt`, galima vilkti pažymėtą apdoroto garso atkarpą. „Reset all edits“ FX juostos gale grąžina aktyvaus šaltinio garsą ir išvalo neišsaugotus pakeitimus. Jei šaltinis viršija vieno darbinio buferio 256 MiB PCM ribą, pažymėk trumpesnę atkarpą ir rinkis „Edit selected range“.
+FX įrankiai atveriami dešinėje nuo „Sample View“. „Preview“ perklauso apdorotą semplą ir „Sample View“ parodo jo bangą arba spektrogramą. Sustabdžius garsą mygtuku „Stop“, „Stop preview“ ar tarpo klavišu, apdorotas vaizdas lieka. „Original“ grąžina darbinį garsą ir vaizdą išsaugant FX nustatymus. Pakeitęs efektą dar kartą spausk „Preview“. „Quick save“ (`Ctrl+S`) išsaugo ir indeksuoja numeruotą WAV, o „Save As…“ leidžia pasirinkti kelią. „Drag sample“ paruošia visą apdorotą WAV vilkimo metu ir panaudoja peržiūros renderį, jei nustatymai sutampa. Laikant `Alt`, galima vilkti pažymėtą apdoroto garso atkarpą. „Reset all edits“ FX juostos gale grąžina aktyvaus šaltinio garsą ir išvalo neišsaugotus pakeitimus. Jei šaltinis viršija vieno darbinio buferio 256 MiB PCM ribą, pažymėk trumpesnę atkarpą ir rinkis „Edit selected range“.
 
 „Noise reduction“ skiltyje pažymėk triukšmo atkarpą bangos formoje ir dešiniuoju pelės mygtuku rinkis „Use selection as noise profile“. „Loop & fades“ persidengimą pritaiko pakeitus „Overlap“. Sandūros grafike pelės ratukas keičia mastelį. „Envelopes“ skiltyje rombas keičia kreivės išlinkį. „Ghost envelopes“ kartu rodo kitas nubrėžtas kreives. Efekto „Free envelope · Dry/Wet“ priskiria jam „Free“ kreivę. Apačia reiškia sausą signalą, viršus reiškia visą efekto signalą.
 
@@ -33,16 +62,16 @@ Po netikėto uždarymo „File → Recover working draft“ atkuria paskutinę �
 
 „Projects“ saugo virtualią aplankų hierarchiją ir semplų nuorodas. „Import“ skaito Python ir Rust `project.json` v1/v2. „Export“ sukuria perkeliamą failų rinkinį. „Project options“ valdo Grid, diskretizavimo dažnį, kanalus, formatą ir lygio apdorojimą. Aplankų parinktys gali paveldėti arba pakeisti atskirus nustatymus.
 
-Darbalaukis ir CLI gali naudoti tą patį vietiniame diske laikomą Rust katalogą. Praleidus `--catalog`, naudojamas `VASILKA_RUST_HOME` arba `.local/catalog-rust.sqlite`. `sample-atlas` paleidžia tą patį CLI. `search` grąžina JSON, o `--text` įjungia teksto eilutes. `search --similar FAILAS` rikiuoja rezultatus pagal panašumą.
+Darbalaukis ir CLI gali naudoti tą patį vietiniame diske laikomą Rust katalogą. Praleidus `--catalog`, pirmiausia tikrinamas `VASILKA_RUST_HOME`, tada `portable.ini`. Kūrimo aplinkos numatytoji vieta yra `.local/catalog-rust.sqlite`. `sample-atlas` paleidžia tą patį CLI. `search` grąžina JSON, o `--text` įjungia teksto eilutes. `search --similar FAILAS` rikiuoja rezultatus pagal panašumą.
 
-### Portatyvus paketas
+### Paketo kūrimas
+
+Naudok „PowerShell 7“, MSVC su x64 CRT, [modelio manifeste](crates/vasilka-catalog/src/clap-assets.json) nurodytus failus, išskleistą ONNX wheel ir [FFmpeg 9.1 kompiliavimo instrukciją](docs/THIRD-PARTY.md). Prieš pakavimą nusistatyk kelių kintamuosius. Aplanke su FFmpeg vykdomaisiais failais turi būti originalios licencijos.
 
 ```powershell
 cargo build --workspace --release --locked
-powershell -NoProfile -File scripts/package-windows.ps1
+./scripts/package-windows.ps1 -Model $model -OnnxRuntime $dll -FfmpegDirectory $ffmpeg -Output target/vasilka-v0.2.0-windows-x64.zip
 ```
-
-Išskleisk ZIP į rašomą aplanką ir paleisk `Vasilka.cmd`. Kai šalia vykdomųjų failų yra `portable.ini`, GUI ir CLI naudoja paketo `data/catalog-rust.sqlite`. `--catalog` ir `VASILKA_RUST_HOME` gali parinkti kitą vietą. Pakavimo parinktys `-FfmpegDirectory` ir `-OnnxRuntime` įdeda jau turimus vietinius runtime failus. CLAP modelio aplanką ir „robust-v1“ parinktį galima pasirinkti „Preferences → Recognition“.
 
 Linux aplinkoje po `cargo build --workspace --release --locked` paleisk `sh scripts/package-linux.sh`. Paketui reikia tos sistemos garso ir grafinės aplinkos bibliotekų. Darbalaukio vilkimas į kitas programas tikrinamas pirmiausia „Windows“ aplinkoje.
 
@@ -68,7 +97,7 @@ target/release/vasilka.exe --catalog target/pavyzdys.sqlite peaks 1 --level 2 --
 target/release/vasilka.exe --catalog target/pavyzdys.sqlite similar --id 1 --weights 50,50,50,50,50
 ```
 
-Numatytoji Rust duomenų bazė yra `.local/catalog-rust.sqlite`. Kelią galima pakeisti su `--catalog` arba `VASILKA_RUST_HOME`. SQLite failą ir jo bangos formų talpyklą laikyk vietiniame diske. Bibliotekas galima indeksuoti iš pasirinkto šaltinio katalogo. `index --force` leidžia perskaičiuoti analizę, `--preferred` suteikia pirmenybę pasirinktam failui, o `Ctrl+C` leidžia tęsti darbus per kitą `index`. Neatsakančios failų sistemos laukimo ribą valdo `--io-timeout`. Šaltinio failai atveriami skaityti.
+Kūrimo aplinkos numatytoji Rust duomenų bazė yra `.local/catalog-rust.sqlite`. Kelią galima pakeisti su `--catalog` arba `VASILKA_RUST_HOME`. SQLite failą ir jo bangos formų talpyklą laikyk vietiniame diske. Bibliotekas galima indeksuoti iš pasirinkto šaltinio katalogo. `index --force` leidžia perskaičiuoti analizę, `--preferred` suteikia pirmenybę pasirinktam failui, o `Ctrl+C` leidžia tęsti darbus per kitą `index`. Neatsakančios failų sistemos laukimo ribą valdo `--io-timeout`. Šaltinio failai atveriami skaityti.
 
 `search` supranta kabutes, `-žodis`, vieno simbolio šabloną `?`, sinonimus, bibliotekos ir aplanko sritį, žymas, klasę bei skaitinius intervalus. `--after-id` leidžia skaityti kitą puslapį nurodžius paskutinį ankstesnio puslapio ID. `tag ID` rodo žymų kilmę, o `tag ID add|reject|clear ŽYMA` keičia rankinį priskyrimą. `asset-user` keičia žvaigždutę, slėpimą, klasę, BPM bei MIDI natą. `exclusion ROOT PREFIX [--restore]` keičia vienos bibliotekos išimtį. `similar` lygina suderinamų versijų rezultatus ir praneša, kiek kandidatų trūksta arba turi kitą analizės versiją. `--start-frame` ir `--end-frame` parenka šaltinio intervalą.
 
@@ -87,9 +116,9 @@ target/release/vasilka.exe --catalog target/importuotas.sqlite import-python 'D:
 
 ### Kodekai ir vietinis CLAP
 
-„Symphonia“ dekoduoja PCM WAV, AIFF, FLAC, „Vorbis“ ir kitus įjungtus formatus. Jei natyvus dekoderis formato nepalaiko, galima naudoti `ffmpeg` ir `ffprobe` iš `PATH` arba pateikti jų kelius `VASILKA_FFMPEG` ir `VASILKA_FFPROBE` kintamuosiuose. Garso srautas lieka šaltinio diskretizavimo dažnio ir kanalų skaičiaus. [FFmpeg paketai](https://ffmpeg.org/download.html)
+„Symphonia“ dekoduoja PCM WAV, AIFF, FLAC, „Vorbis“ ir kitus įjungtus formatus. Pakete yra vietinis FFmpeg garso dekoderis. Už paketo ribų galima naudoti `ffmpeg` ir `ffprobe` iš `PATH` arba pateikti jų kelius `VASILKA_FFMPEG` ir `VASILKA_FFPROBE` kintamuosiuose. Garso srautas lieka šaltinio diskretizavimo dažnio ir kanalų skaičiaus. [FFmpeg paketai](https://ffmpeg.org/download.html)
 
-`clap-check --model APLANKAS --runtime BIBLIOTEKA [FAILAS]` patikrina pasirinktą vietinį modelį ir pasirinktinai išveda failo vektorių bei žymų balus. `classify --model APLANKAS --runtime BIBLIOTEKA [--library ID]` įrašo modelio rezultatus į katalogą ir pakartotinai naudoja to paties šaltinio bei modelio rezultatus. `ORT_DYLIB_PATH` gali nurodyti biblioteką vietoje `--runtime`. Modelio aplanke turi būti `onnx/audio_model.onnx`, `onnx/text_model.onnx`, `config.json`, `preprocessor_config.json`, `tokenizer.json` ir `tokenizer_config.json`. Klasifikavimas naudoja CPU ir gali veikti su jau indeksuota biblioteka.
+Pakete `vasilka.exe clap-check` automatiškai randa modelį. `vasilka.exe clap-repair` atkuria komplekto failus. `clap-check [--model APLANKAS] [--runtime BIBLIOTEKA] [FAILAS]` patikrina pasirinktą vietinį modelį ir pasirinktinai išveda failo vektorių bei žymų balus. `classify [--model APLANKAS] [--runtime BIBLIOTEKA] [--library ID]` įrašo modelio rezultatus į katalogą ir pakartotinai naudoja to paties šaltinio bei modelio rezultatus. `ORT_DYLIB_PATH` gali nurodyti biblioteką vietoje `--runtime`. Modelio aplanke turi būti `onnx/audio_model.onnx`, `onnx/text_model.onnx`, `config.json`, `preprocessor_config.json`, `tokenizer.json` ir `tokenizer_config.json`. Klasifikavimas naudoja CPU ir gali veikti su jau indeksuota biblioteka.
 
 ### Antro etapo patikros
 

@@ -152,12 +152,8 @@ impl Catalog {
     pub fn define_tag(&self, label: &str, instrument: bool) -> Result<()> {
         let label = label.trim();
         let id = tags::canonical_id(label);
-        if id.is_empty()
-            || id.contains(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '\0'))
-        {
-            return Err(invalid(
-                "Enter one tag without spaces, commas or semicolons",
-            ));
+        if id.is_empty() || id.contains([',', ';', '\0']) {
+            return Err(invalid("Enter one tag without commas or semicolons"));
         }
         let mut writer = self.writer()?;
         let tx = writer.db.transaction()?;
@@ -170,7 +166,7 @@ impl Catalog {
         let changed = tx.execute(
             "INSERT INTO tags VALUES (?1,?2,?3,'manual-v1')
              ON CONFLICT(id) DO UPDATE SET label=excluded.label,tag_group=excluded.tag_group
-             WHERE tags.vocabulary='manual-v1'",
+             WHERE tags.vocabulary='manual-v1' AND tags.id<>'fls'",
             params![id, label, group],
         )?;
         if changed == 0 {
@@ -212,7 +208,8 @@ impl Catalog {
         let mut statement=tx.prepare(
             "WITH RECURSIVE tree(id) AS (SELECT ?2 UNION ALL SELECT f.id FROM folders f JOIN tree t ON f.parent_id=t.id WHERE f.library_id=?1)
              SELECT a.asset_id FROM library_assets a JOIN tree ON a.folder_id=tree.id
-             WHERE a.library_id=?1 AND a.missing=0 AND a.excluded=0"
+             WHERE a.library_id=?1 AND a.missing=0 AND a.excluded=0
+               AND NOT EXISTS(SELECT 1 FROM empty_wave_assets e WHERE e.asset_id=a.asset_id)"
         )?;
         let assets = statement
             .query_map(params![library, folder_id], |row| row.get::<_, i64>(0))?

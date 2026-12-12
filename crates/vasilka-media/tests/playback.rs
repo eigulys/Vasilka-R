@@ -107,3 +107,33 @@ fn loading_a_range_seeks_and_remaps_embedded_loop_and_labels() {
     assert_eq!(region.markers.unity_midi, Some(45));
     assert!(vasilka_media::Clip::load_range(&path, 2990..3200).is_err());
 }
+
+#[test]
+fn every_chromatic_key_resamples_and_restarts_the_selection() {
+    let file = Fixture::impulse();
+    for device in [44100.0, 48000.0] {
+        for note in 0..24 {
+            let rate = (device / 2.0_f64.powf(f64::from(note) / 12.0)).round() as u32;
+            let source = PcmSource::open(&file.0).unwrap();
+            let mut reader =
+                PlaybackSource::new(source, 147, Some(1201), NonZeroU32::new(rate).unwrap())
+                    .unwrap();
+            for _ in 0..2 {
+                let mut out = vec![[0.0; 2]; 1400];
+                let count = reader.read(&mut out).unwrap();
+                assert_eq!(count, (1054_u64 * u64::from(rate)).div_ceil(44100) as usize);
+                let peak = out
+                    .iter()
+                    .enumerate()
+                    .max_by(|(_, a), (_, b)| a[0].abs().total_cmp(&b[0].abs()))
+                    .unwrap();
+                assert!(
+                    peak.1[0].abs() > 0.05
+                        && (peak.0 as f64 - 588.0 * f64::from(rate) / 44100.0).abs() < 2.0,
+                    "note {note}, {peak:?}"
+                );
+                reader.restart(147, 1201).unwrap();
+            }
+        }
+    }
+}

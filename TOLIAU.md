@@ -7,7 +7,7 @@
 - [x] Abu paleidimo būdai randa perkeltą komplektą. Modelis tikrinamas fone. Pirmas skenavimas naudoja CLAP, išjungimas bei išorinis pasirinkimas išlieka.
 - [x] „Preferences → Recognition“ rodo modelio vardą, būseną ir dydį. Galima pakeisti, išbandyti, išjungti ir grįžti prie komplekto.
 - [x] „Download CLAP model“ ir „Repair“ tęsia nutrūkusį siuntimą, tikrina failus bei atlieka bandomąjį skaičiavimą. DSP ir žymos pagal failų vardus veikia nepriklausomai.
-- [x] Patikrinti paleidimo, perkėlimo, pirmos analizės, keitimo, atkūrimo ir pakartotinio paleidimo scenarijai atskiroje kopijoje. [Dydžiai, aplinka ir rezultatai](STATUS.md)
+- [x] Patikrinti paleidimo, perkėlimo, pirmos analizės, keitimo, atkūrimo ir pakartotinio paleidimo scenarijai atskiroje kopijoje. Naujoje [„Windows“ virtualioje mašinoje](https://github.com/eigulys/Vasilka-R/actions/runs/48979298101) patikrintas CLAP paleidimas be tinklo ir pasiekiamo „Python“. [Dydžiai, aplinka ir rezultatai](STATUS.md)
 
 Ankstesnių užduočių rezultatai yra [leidimų istorijoje](CHANGELOG.md). Naudojimas aprašytas [vadove](README.md), darbo perdavimas yra [HANDOFF.md](HANDOFF.md).
 

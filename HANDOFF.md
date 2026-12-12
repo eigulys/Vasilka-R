@@ -2,6 +2,8 @@
 
 Atnaujinta 2026-12-12. Saugykla [eigulys/Vasilka-R](https://github.com/eigulys/Vasilka-R), šaka `main`, leidimas [v0.2.0](https://github.com/eigulys/Vasilka-R/releases/tag/v0.2.0). [Pakeitimai](CHANGELOG.md) · [Paleidimas ir duomenys](docs/START.md) · [Patikros](STATUS.md) · [Kiti darbai](TOLIAU.md)
 
+Kodas įrašytas [2a86400](https://github.com/eigulys/Vasilka-R/commit/2a86400b07fc66315be92731c9dfb235be647c21). [„Windows“ patikra](https://github.com/eigulys/Vasilka-R/actions/runs/48979298101) sėkmingai patikrino įkeltą ZIP. Prie leidimo pateikti `SHA256SUMS.txt` ir atitinkamas FFmpeg 9.1 šaltinio archyvas. Praėjo visi 98 testai, įskaitant keturis papildomus.
+
 ## Kas svarbu tęsiant
 
 - „Windows 11 x64“ ZIP yra pagrindinis produktas. Perkeliant išsaugoti visą `data` aplanką. Senas `.local/catalog-rust.sqlite` ir „Python“ katalogas lieka atskiri. 12-oji migracija paslepia tuščius WAV. Katalogo bandymams naudoti kopiją.
